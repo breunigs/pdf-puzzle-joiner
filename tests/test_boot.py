@@ -174,6 +174,7 @@ def test_auto_align_leaves_legends_alone(tmp_path, monkeypatch):
     window.add_legend_from_page(page)
     legend = window.pieces[1]
     legend.x, legend.y = 900.0, 50.0
+    offset = (legend.x - page.x, legend.y - page.y)
 
     seen = {}
 
@@ -187,7 +188,9 @@ def test_auto_align_leaves_legends_alone(tmp_path, monkeypatch):
     assert QThreadPool.globalInstance().waitForDone(10000)
     QApplication.processEvents()
     assert seen.get("pieces") == [page], "legends must be kept out of matching"
-    assert (legend.x, legend.y) == (900.0, 50.0)
+    # Measured against the page: the pass recentres the whole assembly on the
+    # origin, so what must not change is where the legend sits on the map.
+    assert (legend.x - page.x, legend.y - page.y) == offset
     window.close()
 
 
