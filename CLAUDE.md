@@ -118,7 +118,7 @@ What is borrowed is the tile stack (fetching, caching, zoom choice, reprojection
 - `_compute_optimal_rotation` sees map pieces only: a legend is not part of the shape being minimised, and it does not keep the angle it is measured at. `_export_affines` then rides each legend along the global rotation as far as its anchor, re-emits it upright, and runs `separate_legends` to nudge any overlaps apart (all three in `legend.py`); everything downstream is affine-generic and needs no legend case. `export_order` puts legends last so they composite on top.
 
 ### `widgets.py`
-- `HandleItem`, `TransformHandles`: GIMP-style resize/rotate handles.
+- `HandleItem`, `TransformHandles`: GIMP-style resize/rotate handles. `_snapped_rotation_delta` makes a legend magnetic about 0/90/180/270 within 8 degrees, shared by the rotate handle and the canvas-drag rotate since both compute the same delta. Legends only: the export squares one up regardless, so its canvas angle exists to line it up against a map that sits askew, and a page keeps the fine control matching needs.
 - `PuzzlePieceItem`: syncs between model and scene, red border when selected.
 - `PuzzleScene`, `PuzzleView`: virtual canvas with zoom/pan.
 - `ThumbnailPanel`: horizontal strip with lock/matched/group indicators; green border for legends, which are never "matched" and so must skip the unmatched tint. Right-click offers Lock plus Add Legend on a page, and on a legend Duplicate/Delete plus Group With and Ungroup, relayed to `MainWindow` as signals. Grouping names two legends at once and selection here is one at a time, so the partner comes from a submenu rather than from the selection.

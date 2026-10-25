@@ -5,6 +5,7 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 
 import sys
 import numpy as np
+import pytest
 from PySide6.QtCore import QThreadPool
 from PySide6.QtWidgets import QApplication
 from puzzle_joiner.main_window import MainWindow
@@ -363,6 +364,42 @@ class TestLegendGroups:
         assert all(p.legend_group == group for p in legends)
         window.close()
         reloaded.close()
+
+
+class TestLegendRotationSnap:
+    """A legend reads properly at a right angle, so it is magnetic about them."""
+
+    def _snap(self, piece, start, delta):
+        from puzzle_joiner.widgets import _snapped_rotation_delta
+        return _snapped_rotation_delta(piece, start, delta)
+
+    def _legend(self):
+        piece = PuzzlePiece()
+        piece.is_legend = True
+        return piece
+
+    def test_a_near_right_angle_lands_on_it(self):
+        assert self._snap(self._legend(), 0.0, 87.0) == pytest.approx(90.0)
+
+    def test_zero_is_one_of_them(self):
+        assert self._snap(self._legend(), 0.0, -3.0) == pytest.approx(0.0)
+
+    def test_every_quarter_turn_attracts(self):
+        for target in (0.0, 90.0, 180.0, 270.0, 360.0):
+            assert self._snap(self._legend(), 0.0, target - 4.0) == \
+                pytest.approx(target)
+
+    def test_a_deliberate_angle_is_left_alone(self):
+        assert self._snap(self._legend(), 0.0, 60.0) == pytest.approx(60.0)
+
+    def test_it_measures_from_where_the_drag_started(self):
+        """The delta is applied on top of the piece's existing rotation."""
+        assert self._snap(self._legend(), 30.0, 57.0) == pytest.approx(60.0)
+
+    def test_a_page_is_never_snapped(self):
+        """Matching needs the fine control."""
+        page = PuzzlePiece()
+        assert self._snap(page, 0.0, 87.0) == pytest.approx(87.0)
 
 
 def _entry_script_path():

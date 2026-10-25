@@ -110,6 +110,27 @@ def _resize_cursor_for_handle(handle, piece_item):
     return QCursor(cursors[sector])
 
 
+# How near a right angle a legend must be turned before it snaps to one.
+_LEGEND_SNAP_DEGREES = 8.0
+
+
+def _snapped_rotation_delta(piece, start_rot: float, delta: float) -> float:
+    """`delta`, adjusted so a legend lands on a right angle when close to one.
+
+    Legends only. The export squares a legend up regardless, so its angle on
+    the canvas is there to line it up against a map that sits askew, and the
+    four right angles are where it reads properly — worth being magnetic
+    about. A page keeps fine control, since matching needs it.
+    """
+    if not piece.is_legend:
+        return delta
+    target = start_rot + delta
+    snapped = round(target / 90.0) * 90.0
+    if abs(target - snapped) <= _LEGEND_SNAP_DEGREES:
+        return delta + (snapped - target)
+    return delta
+
+
 class HandleItem(QGraphicsRectItem):
     CORNER = "corner"
     EDGE = "edge"
@@ -179,7 +200,8 @@ class HandleItem(QGraphicsRectItem):
                 current_pos.y() - cy_world,
                 current_pos.x() - cx_world,
             ))
-            delta_rot = current_angle - start_angle
+            delta_rot = _snapped_rotation_delta(
+                piece, self._drag_start_rot, current_angle - start_angle)
             rad = math.radians(delta_rot)
             cos_d = math.cos(rad)
             sin_d = math.sin(rad)
@@ -808,7 +830,8 @@ class PuzzleView(QGraphicsView):
                     scene_pos.y() - cy,
                     scene_pos.x() - cx,
                 ))
-                delta_rot = current_angle - start_angle
+                delta_rot = _snapped_rotation_delta(
+                    piece, self._drag_start_rot, current_angle - start_angle)
                 rad = math.radians(delta_rot)
                 cos_d = math.cos(rad)
                 sin_d = math.sin(rad)
