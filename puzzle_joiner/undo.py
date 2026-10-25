@@ -247,6 +247,33 @@ class LockCommand(QUndoCommand):
             self.sync_fn(self.piece)
 
 
+class LegendGroupCommand(QUndoCommand):
+    """Undoable change to which group a set of legends belongs to.
+
+    Takes the whole assignment rather than a toggle, because grouping two
+    legends that each already belong to a group has to merge both lots into one
+    and undo has to put every one of them back where it was.
+    """
+
+    def __init__(self, assignments, sync_fn=None, description="Group Legends"):
+        super().__init__(description)
+        self.assignments = dict(assignments)
+        self.previous = {piece: piece.legend_group for piece in self.assignments}
+        self.sync_fn = sync_fn
+
+    def _apply(self, groups):
+        for piece, group in groups.items():
+            piece.legend_group = group
+            if self.sync_fn:
+                self.sync_fn(piece)
+
+    def redo(self):
+        self._apply(self.assignments)
+
+    def undo(self):
+        self._apply(self.previous)
+
+
 class GeorefCommand(QUndoCommand):
     """Undoable replacement of a page's ground control points."""
 

@@ -27,7 +27,7 @@ puzzle_joiner/
   legend.py                # Legend instances, export anchor + uprighting math
   georef.py                # QGIS bridge: OSM tile rendering + GCP transform fitting
   export.py                # Layered + flattened TIFF export
-  undo.py                  # QUndoCommand subclasses (TransformCommand, SnapCommand, CropCommand, LockCommand, GeorefCommand)
+  undo.py                  # QUndoCommand subclasses (TransformCommand, SnapCommand, CropCommand, LockCommand, GeorefCommand, LegendGroupCommand)
   worker.py                # WorkerSignals, Worker (QRunnable pattern)
   widgets.py               # All Qt widgets (handles, piece items, scene, view, thumbnails, dialogs)
   main_window.py           # MainWindow (toolbar, import flow, action handlers)
@@ -121,7 +121,7 @@ What is borrowed is the tile stack (fetching, caching, zoom choice, reprojection
 - `HandleItem`, `TransformHandles`: GIMP-style resize/rotate handles.
 - `PuzzlePieceItem`: syncs between model and scene, red border when selected.
 - `PuzzleScene`, `PuzzleView`: virtual canvas with zoom/pan.
-- `ThumbnailPanel`: horizontal strip with lock/matched indicators; green border for legends, which are never "matched" and so must skip the unmatched tint. Right-click offers Lock plus Add Legend on a page, Duplicate/Delete on a legend, relayed to `MainWindow` as signals.
+- `ThumbnailPanel`: horizontal strip with lock/matched/group indicators; green border for legends, which are never "matched" and so must skip the unmatched tint. Right-click offers Lock plus Add Legend on a page, and on a legend Duplicate/Delete plus Group With and Ungroup, relayed to `MainWindow` as signals. Grouping names two legends at once and selection here is one at a time, so the partner comes from a submenu rather than from the selection.
 - `PuzzleScene.update_legend_anchor`: dashed marker showing the point the export will pivot a selected legend on. `get_neighbors` and `get_drag_group` both exclude legends, so no snap can reach them and no lock group can drag them.
 - `PdfImportDialog`: page selection grid with async thumbnail generation.
 - `CutToolDialog`: crop region editor showing the full uncropped image, unmasked so an existing lasso can be pushed outwards. Two tools: Rectangle (`CropRectItem`) and Lasso (`LassoItem`).

@@ -44,6 +44,10 @@ class PuzzlePiece:
         self.legend_source_key: str = ""
         self.legend_rect: Optional[tuple] = None
         self.legend_instance: int = 0
+        # Legends sharing a non-zero group move and duplicate together, which
+        # is how a legend box and the scale bar beside it stay a pair. 0 is
+        # ungrouped; pages never carry one.
+        self.legend_group: int = 0
         # Ground control points tying this page to the world, as
         # [(img_x, img_y, map_x, map_y), ...]. The image coords are full-image
         # ones — the same space as `crop_rect` and `lasso_poly`, and the space

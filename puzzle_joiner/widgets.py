@@ -542,9 +542,15 @@ class PuzzleScene(QGraphicsScene):
         """Return all pieces that should move together when dragging piece.
 
         Unlocked pieces move individually. Locked pieces move all locked pieces.
-        Legends always move alone — they are positioned against the map by hand.
+        A legend moves with its group and never with the map, which it is
+        positioned against by hand — so a locked page cannot drag one along.
         """
-        if not piece.is_locked or piece.is_legend:
+        if piece.is_legend:
+            if not piece.legend_group:
+                return [piece]
+            return [p for p in self.piece_items
+                    if p.is_legend and p.legend_group == piece.legend_group]
+        if not piece.is_locked:
             return [piece]
         return [p for p in self.piece_items if p.is_locked and not p.is_legend]
 
@@ -953,11 +959,13 @@ class ThumbnailWidget(QWidget):
 
         name = piece.display_name or os.path.basename(piece.source_path)
         extra = ""
-        if not piece.is_legend:
-            if piece.is_locked:
-                extra = " [L]"
-            elif not piece.is_matched:
-                extra = " (!)"
+        if piece.is_legend:
+            if piece.legend_group:
+                extra = f" [G{piece.legend_group}]"
+        elif piece.is_locked:
+            extra = " [L]"
+        elif not piece.is_matched:
+            extra = " (!)"
         self.name_label.setText(name + extra)
 
         # Update border, preserving selection highlight
@@ -992,6 +1000,8 @@ class ThumbnailPanel(QWidget):
     add_legend_requested = Signal(object)  # source page PuzzlePiece
     duplicate_requested = Signal(object)   # legend PuzzlePiece
     delete_requested = Signal(object)      # PuzzlePiece
+    group_requested = Signal(object, object)   # two legend PuzzlePieces
+    ungroup_requested = Signal(object)         # legend PuzzlePiece
 
     def __init__(self):
         super().__init__()
@@ -1050,13 +1060,45 @@ class ThumbnailPanel(QWidget):
     def _on_thumb_clicked(self, piece: PuzzlePiece):
         self.piece_selected.emit(piece)
 
+    def _group_targets(self, piece: PuzzlePiece) -> list:
+        """The legends `piece` could be grouped with: every other one, bar its own."""
+        return [p for p in self.thumb_widgets
+                if p is not piece and p.is_legend
+                and not (piece.legend_group
+                         and p.legend_group == piece.legend_group)]
+
+    def _add_group_menu(self, menu, piece):
+        """Fill a submenu with the legends `piece` can join, keyed by action.
+
+        Grouping needs two legends named at once, and selection here is one at
+        a time, so the partner is picked from a submenu rather than from the
+        selection.
+        """
+        targets = {}
+        for other in self._group_targets(piece):
+            label = other.display_name or os.path.basename(other.source_path)
+            if other.legend_group:
+                label += f" [G{other.legend_group}]"
+            targets[menu.addAction(label)] = other
+        if not targets:
+            menu.setEnabled(False)
+        return targets
+
     def _on_thumb_right_clicked(self, piece: PuzzlePiece, global_pos):
         menu = QMenu(self)
         lock_action = None
+        group_targets = {}
+        ungroup_action = None
         if piece.is_legend:
-            dup_action = menu.addAction("Duplicate Legend")
+            dup_action = menu.addAction(
+                "Duplicate Legend Group" if piece.legend_group
+                else "Duplicate Legend")
             del_action = menu.addAction("Delete Legend")
             add_action = None
+            menu.addSeparator()
+            group_targets = self._add_group_menu(menu.addMenu("Group With"), piece)
+            if piece.legend_group:
+                ungroup_action = menu.addAction("Ungroup")
         else:
             lock_action = menu.addAction("Unlock" if piece.is_locked else "Lock")
             menu.addSeparator()
@@ -1076,6 +1118,10 @@ class ThumbnailPanel(QWidget):
             self.duplicate_requested.emit(piece)
         elif chosen is del_action:
             self.delete_requested.emit(piece)
+        elif chosen is ungroup_action:
+            self.ungroup_requested.emit(piece)
+        elif chosen in group_targets:
+            self.group_requested.emit(piece, group_targets[chosen])
 
 
 class ThumbnailWorkerSignals(QObject):

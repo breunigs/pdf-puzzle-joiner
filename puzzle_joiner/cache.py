@@ -92,6 +92,7 @@ def save_layout(cache_dir: str, pieces, snap_pairs=None, georef_method=None) -> 
                 "rect": list(piece.legend_rect) if piece.legend_rect else None,
                 "instance": piece.legend_instance,
                 "display_name": piece.display_name,
+                "group": piece.legend_group,
             }
         entries.append(entry)
     data = {"pieces": entries}

@@ -41,7 +41,7 @@ from .widgets import (
 )
 from .undo import (
     TransformCommand, SnapCommand, SnapAllCommand, DeleteCommand, LockCommand,
-    CropCommand, AddPieceCommand, GeorefCommand,
+    CropCommand, AddPieceCommand, GeorefCommand, LegendGroupCommand,
 )
 
 
@@ -172,6 +172,8 @@ class MainWindow(QMainWindow):
         self.thumbnail_panel.add_legend_requested.connect(self.add_legend_from_page)
         self.thumbnail_panel.duplicate_requested.connect(self.duplicate_legend)
         self.thumbnail_panel.delete_requested.connect(self.delete_piece)
+        self.thumbnail_panel.group_requested.connect(self.group_legends)
+        self.thumbnail_panel.ungroup_requested.connect(self.ungroup_legend)
         main_layout.addWidget(self.thumbnail_panel)
 
         # Canvas
@@ -800,12 +802,70 @@ class MainWindow(QMainWindow):
         self._install_legend(legend, "Legend added.")
 
     def duplicate_legend(self, legend: PuzzlePiece):
+        """Duplicate a legend, or its whole group when it belongs to one.
+
+        A group is duplicated as a group: every member is offset by the same
+        amount, so the copies keep the arrangement the originals have, and they
+        get a group of their own — sharing the originals' group would mean
+        dragging the copy moved the originals too.
+        """
         if not legend.is_legend:
             return
-        instance = self._next_legend_instance()
-        name = re.sub(r" #\d+$", "", legend.display_name)
-        clone = clone_legend_piece(legend, instance, f"{name} #{instance}")
-        self._install_legend(clone, "Legend duplicated.")
+        members = self._group_members(legend)
+        group = self._next_legend_group() if legend.legend_group else 0
+        clones = []
+        for member in members:
+            instance = self._next_legend_instance() + len(clones)
+            name = re.sub(r" #\d+$", "", member.display_name)
+            clone = clone_legend_piece(member, instance, f"{name} #{instance}")
+            clone.legend_group = group
+            clones.append(clone)
+        # One offset for the lot, taken from the legend that was clicked, so the
+        # copies sit together rather than each by its own member.
+        dx = clones[members.index(legend)].x - legend.x
+        dy = clones[members.index(legend)].y - legend.y
+        for member, clone in zip(members, clones):
+            clone.x, clone.y = member.x + dx, member.y + dy
+        self._install_legends(
+            clones,
+            "Legend duplicated." if len(clones) == 1
+            else f"Legend group duplicated ({len(clones)} legends).",
+            select=clones[members.index(legend)])
+
+    def _group_members(self, legend: PuzzlePiece) -> list:
+        """The legends that move with `legend` — itself alone when ungrouped."""
+        if not legend.legend_group:
+            return [legend]
+        return [p for p in self.pieces
+                if p.is_legend and p.legend_group == legend.legend_group]
+
+    def _next_legend_group(self) -> int:
+        used = [p.legend_group for p in self.pieces if p.is_legend]
+        return max(used, default=0) + 1
+
+    def group_legends(self, legend: PuzzlePiece, other: PuzzlePiece):
+        """Put two legends, and anything already grouped with either, in one group."""
+        if not (legend.is_legend and other.is_legend) or legend is other:
+            return
+        members = self._group_members(legend) + self._group_members(other)
+        group = self._next_legend_group()
+        self.undo_stack.push(LegendGroupCommand(
+            {p: group for p in members}, sync_fn=self._sync_grouped_legend))
+        self.status_bar.showMessage(
+            f"{len(members)} legends grouped as G{group}.")
+
+    def ungroup_legend(self, legend: PuzzlePiece):
+        if not legend.is_legend or not legend.legend_group:
+            return
+        members = self._group_members(legend)
+        self.undo_stack.push(LegendGroupCommand(
+            {p: 0 for p in members}, sync_fn=self._sync_grouped_legend,
+            description="Ungroup Legends"))
+        self.status_bar.showMessage(f"{len(members)} legends ungrouped.")
+
+    def _sync_grouped_legend(self, piece):
+        self.thumbnail_panel.update_piece(piece)
+        self._auto_save_layout()
 
     def delete_piece(self, piece: PuzzlePiece):
         """Delete a piece chosen from the thumbnail panel rather than the canvas."""
@@ -822,13 +882,24 @@ class MainWindow(QMainWindow):
         return f"Legend {base}"
 
     def _install_legend(self, legend: PuzzlePiece, message: str):
-        legend.rebuild_display_pixmap()
-        legend.rebuild_thumbnail()
-        self.undo_stack.push(AddPieceCommand(
-            legend, self.pieces, self.scene, self.thumbnail_panel,
-            post_fn=self._auto_save_layout,
-        ))
-        self.on_thumbnail_select(legend)
+        self._install_legends([legend], message)
+
+    def _install_legends(self, legends: list, message: str, select=None):
+        """Add legends as one undo step, so a duplicated group undoes as one."""
+        for legend in legends:
+            legend.rebuild_display_pixmap()
+            legend.rebuild_thumbnail()
+        macro = len(legends) > 1
+        if macro:
+            self.undo_stack.beginMacro(f"Add {len(legends)} Legends")
+        for legend in legends:
+            self.undo_stack.push(AddPieceCommand(
+                legend, self.pieces, self.scene, self.thumbnail_panel,
+                post_fn=self._auto_save_layout,
+            ))
+        if macro:
+            self.undo_stack.endMacro()
+        self.on_thumbnail_select(select or legends[0])
         self.status_bar.showMessage(message)
 
     # --- Lock/Unlock ---
@@ -837,6 +908,14 @@ class MainWindow(QMainWindow):
         piece = self.scene.get_selected_piece()
         if piece is None:
             self.status_bar.showMessage("Select a piece first.")
+            return
+        if piece.is_legend:
+            # Locking only ever meant "drag with the other locked pages", which
+            # a legend is deliberately kept out of. Grouping is its equivalent,
+            # and it needs a second legend named, so it lives in the menu.
+            self.status_bar.showMessage(
+                "Legends group rather than lock — right-click one in the "
+                "thumbnail strip and pick Group With.")
             return
         cmd = LockCommand(piece, sync_fn=self._sync_piece)
         self.undo_stack.push(cmd)
@@ -1070,6 +1149,7 @@ class MainWindow(QMainWindow):
                 source, definition["rect"], None, instance=instance,
                 display_name=definition.get("display_name", ""),
             )
+            legend.legend_group = definition.get("group", 0)
             legend.rebuild_display_pixmap()
             legend.rebuild_thumbnail()
             self.pieces.append(legend)

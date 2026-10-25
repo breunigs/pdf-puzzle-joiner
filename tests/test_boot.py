@@ -231,6 +231,140 @@ def test_page_actions_are_refused_while_a_legend_is_selected(tmp_path, monkeypat
     window.close()
 
 
+def _two_legends(tmp_path, monkeypatch):
+    window, page = _window_with_page(tmp_path)
+    _stub_legend_dialog(monkeypatch, (300, 20, 80, 60))
+    window.add_legend_from_page(page)
+    window.add_legend_from_page(page)
+    first, second = window.pieces[1], window.pieces[2]
+    first.x, first.y = 1000.0, 100.0
+    second.x, second.y = 1000.0, 200.0
+    return window, page, first, second
+
+
+class TestLegendGroups:
+    """Grouped legends move and duplicate together."""
+
+    def test_locking_a_legend_is_refused(self, tmp_path, monkeypatch):
+        """It would do nothing at all, so it says what to use instead."""
+        window, _page, first, _second = _two_legends(tmp_path, monkeypatch)
+        window.on_thumbnail_select(first)
+        window.on_lock_toggle()
+        assert not first.is_locked
+        assert "Group With" in window.status_bar.currentMessage()
+        window.close()
+
+    def test_grouping_puts_both_in_one_group(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        assert first.legend_group == second.legend_group != 0
+        window.close()
+
+    def test_grouping_is_undoable(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        window.undo_stack.undo()
+        assert (first.legend_group, second.legend_group) == (0, 0)
+        window.undo_stack.redo()
+        assert first.legend_group == second.legend_group != 0
+        window.close()
+
+    def test_a_group_drags_as_one(self, tmp_path, monkeypatch):
+        window, page, first, second = _two_legends(tmp_path, monkeypatch)
+        assert window.scene.get_drag_group(first) == [first]
+        window.group_legends(first, second)
+        group = window.scene.get_drag_group(first)
+        assert set(group) == {first, second}
+        assert page not in group, "a legend never drags the map"
+        window.close()
+
+    def test_a_locked_page_does_not_drag_a_grouped_legend(self, tmp_path,
+                                                          monkeypatch):
+        window, page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        page.is_locked = True
+        first.is_locked = True
+        assert window.scene.get_drag_group(page) == [page]
+        window.close()
+
+    def test_ungrouping_clears_every_member(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        window.ungroup_legend(second)
+        assert (first.legend_group, second.legend_group) == (0, 0)
+        window.close()
+
+    def test_grouping_merges_existing_groups(self, tmp_path, monkeypatch):
+        window, page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.add_legend_from_page(page)
+        third = window.pieces[3]
+        window.group_legends(first, second)
+        window.group_legends(second, third)
+        assert first.legend_group == second.legend_group == third.legend_group
+        window.close()
+
+    def test_duplicating_a_group_copies_every_member(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        window.duplicate_legend(first)
+        legends = [p for p in window.pieces if p.is_legend]
+        assert len(legends) == 4
+        window.close()
+
+    def test_the_copies_keep_the_arrangement(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        window.duplicate_legend(first)
+        clones = [p for p in window.pieces if p.is_legend
+                  and p not in (first, second)]
+        offsets = {(c.x - o.x, c.y - o.y)
+                   for c, o in zip(clones, (first, second))}
+        assert len(offsets) == 1, "every member must move by the same amount"
+        window.close()
+
+    def test_the_copies_form_their_own_group(self, tmp_path, monkeypatch):
+        """Sharing the originals' group would drag them along with the copy."""
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        window.duplicate_legend(first)
+        clones = [p for p in window.pieces if p.is_legend
+                  and p not in (first, second)]
+        assert clones[0].legend_group == clones[1].legend_group
+        assert clones[0].legend_group != first.legend_group
+        window.close()
+
+    def test_duplicating_a_group_undoes_as_one_step(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        before = window.undo_stack.count()
+        window.duplicate_legend(first)
+        assert window.undo_stack.count() == before + 1
+        window.undo_stack.undo()
+        assert sum(1 for p in window.pieces if p.is_legend) == 2
+        window.close()
+
+    def test_an_ungrouped_legend_duplicates_alone(self, tmp_path, monkeypatch):
+        window, _page, first, _second = _two_legends(tmp_path, monkeypatch)
+        window.duplicate_legend(first)
+        assert sum(1 for p in window.pieces if p.is_legend) == 3
+        assert all(p.legend_group == 0 for p in window.pieces if p.is_legend)
+        window.close()
+
+    def test_a_group_survives_a_reload(self, tmp_path, monkeypatch):
+        window, _page, first, second = _two_legends(tmp_path, monkeypatch)
+        window.group_legends(first, second)
+        group = first.legend_group
+        window._auto_save_layout()
+
+        reloaded, _page2 = _window_with_page(tmp_path)
+        reloaded._restore_layout()
+        legends = [p for p in reloaded.pieces if p.is_legend]
+        assert len(legends) == 2
+        assert all(p.legend_group == group for p in legends)
+        window.close()
+        reloaded.close()
+
+
 def _entry_script_path():
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "puzzle-joiner")
