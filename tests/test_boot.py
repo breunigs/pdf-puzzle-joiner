@@ -215,6 +215,22 @@ def test_check_deps_reports_missing(monkeypatch):
     assert "convert" in result
 
 
+def test_page_actions_are_refused_while_a_legend_is_selected(tmp_path, monkeypatch):
+    window, page = _window_with_page(tmp_path)
+    _stub_legend_dialog(monkeypatch, (300, 20, 80, 60))
+    window.add_legend_from_page(page)
+    legend = window.pieces[1]
+
+    window.on_thumbnail_select(legend)
+    assert not window.action_add_legend.isEnabled()
+    assert not window.action_georef.isEnabled()
+
+    window.on_thumbnail_select(page)
+    assert window.action_add_legend.isEnabled()
+    assert window.action_georef.isEnabled()
+    window.close()
+
+
 def _entry_script_path():
     return os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                         "puzzle-joiner")

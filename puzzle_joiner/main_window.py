@@ -967,6 +967,17 @@ class MainWindow(QMainWindow):
             self.action_snap.setEnabled(False)
         else:
             self.action_snap.setEnabled(bool(self.scene.get_neighbors(piece)))
+        self._update_page_actions(piece)
+
+    def _update_page_actions(self, piece):
+        """Grey out the page-only actions while a legend is selected.
+
+        Both refuse a legend anyway — a legend is cut from a page, and carries
+        no geography — so the button says as much before it is pressed.
+        """
+        is_legend = piece is not None and piece.is_legend
+        self.action_add_legend.setEnabled(not is_legend)
+        self.action_georef.setEnabled(not is_legend)
 
     def on_scene_selection_changed(self, piece):
         self.thumbnail_panel.select_piece(piece)

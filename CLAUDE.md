@@ -132,7 +132,7 @@ What is borrowed is the tile stack (fetching, caching, zoom choice, reprojection
 - Hole rings are `LassoItem`s with `hole` set, drawn blue and kept in `CropView.lasso_holes` beside the outline in `lasso_item`. A hole dims its *inside* rather than its outside, so each ring dims only what it cuts away and the overlays add up to the right picture with no path algebra between them. At most one ring is ever open for drawing, which is what `_open_ring` keys every gesture off. Right-clicking a point of a three-point hole deletes the hole, since a triangle cannot give up a point — that is the way to get rid of one.
 
 ### `main_window.py`
-Toolbar workflow: Open PDF/Images → Auto-Detect → Snap → Cut → Add Legend → Georeference → Lock → Export. Manages piece list, threading, progress dialogs.
+Toolbar workflow: Open PDF/Images → Auto-Detect → Snap → Cut → Add Legend → Georeference → Lock → Export. Add Legend and Georeference grey out while a legend is selected. Manages piece list, threading, progress dialogs.
 
 **Export.** `on_export` opens `ExportOptionsDialog` first and asks for a path second, so backing out of the choice costs nothing. The selected files are written one after another, never concurrently: each sizes its band to the free memory, and two in flight would each believe they had the RAM the other was using.
 
