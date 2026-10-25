@@ -372,6 +372,7 @@ class MainWindow(QMainWindow):
             name = os.path.basename(pdf_path)
             self.status_bar.showMessage(f"Loaded {n} pages from {name}")
             self.view.fit_all()
+            self._select_first_page()
             if then:
                 self._open_pdfs(then)
             elif not had_layout and len(self.pieces) >= 2:
@@ -422,10 +423,24 @@ class MainWindow(QMainWindow):
             had_layout = self._restore_layout()
             self.status_bar.showMessage(f"Loaded {len(result)} images")
             self.view.fit_all()
+            self._select_first_page()
             if not had_layout and len(self.pieces) >= 2:
                 self.on_auto_detect()
 
         self._run_with_progress("Loading images", task, on_done=on_done)
+
+    def _select_first_page(self):
+        """Select the first page once an import finishes.
+
+        An import that lands on nothing selected leaves every page-only action
+        reporting "select a page first", which is a poor thing to open on. The
+        first page is the one to start from, and legends are skipped — a
+        restored layout brings them back alongside the pages.
+        """
+        for piece in self.pieces:
+            if not piece.is_legend:
+                self.on_thumbnail_select(piece)
+                return
 
     def _add_piece_from_array(self, bgra: np.ndarray, source_path: str, idx: int,
                               crop_rect: tuple = None, display_name: str = "",

@@ -366,6 +366,33 @@ class TestLegendGroups:
         reloaded.close()
 
 
+class TestFirstPageSelection:
+    """An import that selects nothing opens on every page action refusing."""
+
+    def test_the_first_page_is_selected(self, tmp_path):
+        window, page = _window_with_page(tmp_path)
+        window.scene.clearSelection()
+        window._select_first_page()
+        assert window.scene.get_selected_piece() is page
+        window.close()
+
+    def test_a_legend_is_never_the_one_picked(self, tmp_path, monkeypatch):
+        window, page = _window_with_page(tmp_path)
+        _stub_legend_dialog(monkeypatch, (300, 20, 80, 60))
+        window.add_legend_from_page(page)
+        window.scene.clearSelection()
+        window._select_first_page()
+        assert window.scene.get_selected_piece() is page
+        window.close()
+
+    def test_an_empty_window_is_survived(self, tmp_path):
+        QApplication.instance() or QApplication(sys.argv)
+        window = MainWindow()
+        window._select_first_page()
+        assert window.scene.get_selected_piece() is None
+        window.close()
+
+
 class TestLegendRotationSnap:
     """A legend reads properly at a right angle, so it is magnetic about them."""
 

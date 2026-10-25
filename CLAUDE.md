@@ -136,7 +136,7 @@ Toolbar workflow: Open PDF/Images → Auto-Detect → Snap → Cut → Add Legen
 
 **Export.** `on_export` opens `ExportOptionsDialog` first and asks for a path second, so backing out of the choice costs nothing. The selected files are written one after another, never concurrently: each sizes its band to the free memory, and two in flight would each believe they had the RAM the other was using.
 
-**Georeferencing.** `on_georeference` opens `GeorefDialog` on the selected page (legends carry no geography and are refused) and pushes a `GeorefCommand`; control points draw nothing on the canvas, so it needs no `sync_fn`. The method is one per document, kept in `self._georef_method`, saved into `layout.json` — whose cache dir is already per input PDF — and read back by `load_georef_method`. `on_export` starts QGIS on the GUI thread before the export worker begins, since the fit runs on that worker.
+**Selection after an import.** `_select_first_page` picks the first page once pages are loaded, skipping legends. An import that lands on nothing selected opens with every page-only action reporting "select a page first".
 
 **Legends.** `_map_pieces()` is the matching set — Auto-Detect and Snap both run on it, so legends are never matched or moved by them (Auto-Detect leaves them exactly where they are and says so in the status bar). `add_legend_from_page` opens `CutToolDialog` in `mode="legend"`, `duplicate_legend` clones one, and both go on the undo stack via `AddPieceCommand`. `_restore_legends` re-cuts saved legends before `load_layout` positions them, skipping any whose page is not loaded.
 
