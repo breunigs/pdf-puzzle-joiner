@@ -1,3 +1,4 @@
+import itertools
 import math
 import os
 
@@ -15,8 +16,8 @@ from puzzle_joiner.model import PuzzlePiece
 from puzzle_joiner.widgets import PuzzleScene
 from puzzle_joiner.legend import (
     SEPARATION_MARGIN, _ray_overlap_interval, anchor_local, anchor_pair,
-    clone_legend_piece, convex_parts, make_legend_piece, map_outlines,
-    nearest_map_point,
+    clone_legend_piece, convex_parts, make_legend_piece, map_holes, map_outlines,
+    map_regions, nearest_map_point,
     upright_affine,
 )
 from puzzle_joiner.export import (
@@ -167,6 +168,88 @@ class TestConvexParts:
 
     def test_too_few_points_give_nothing(self):
         assert convex_parts(np.array([[0, 0], [1, 1]], dtype=np.float32)) == []
+
+
+class TestConvexPartsWithHoles:
+    """A hole must be bridged into the outline, so the triangles leave it open."""
+
+    SQUARE = np.array([[0, 0], [100, 0], [100, 100], [0, 100]], dtype=np.float32)
+    HOLE = np.array([[40, 40], [60, 40], [60, 60], [40, 60]], dtype=np.float32)
+
+    def _area(self, parts):
+        return sum(abs(cv2.contourArea(p)) for p in parts)
+
+    def test_the_hole_area_is_left_out(self):
+        parts = convex_parts(self.SQUARE, [self.HOLE])
+        assert self._area(parts) == pytest.approx(100 * 100 - 20 * 20, abs=1e-3)
+
+    def test_nothing_covers_the_hole(self):
+        for part in convex_parts(self.SQUARE, [self.HOLE]):
+            assert cv2.pointPolygonTest(
+                part.reshape(-1, 1, 2).astype(np.float32), (50.0, 50.0), False) < 0
+
+    def test_the_outline_is_still_covered(self):
+        parts = convex_parts(self.SQUARE, [self.HOLE])
+        for point in ((5.0, 5.0), (95.0, 95.0), (50.0, 10.0), (10.0, 50.0),
+                      (50.0, 90.0), (90.0, 50.0)):
+            assert any(cv2.pointPolygonTest(
+                p.reshape(-1, 1, 2).astype(np.float32), point, False) >= 0
+                for p in parts), point
+
+    def test_every_part_is_convex(self):
+        """Trapezoids here, not triangles — convexity is all the clipping needs."""
+        for part in convex_parts(self.SQUARE, [self.HOLE]):
+            hull = cv2.convexHull(part.astype(np.float32))
+            assert abs(cv2.contourArea(hull)) == pytest.approx(
+                abs(cv2.contourArea(part.astype(np.float32))), abs=1e-3)
+
+    def test_parts_do_not_overlap(self):
+        parts = convex_parts(self.SQUARE, [self.HOLE])
+        for a, b in itertools.combinations(parts, 2):
+            area, _ = cv2.intersectConvexConvex(a.astype(np.float32),
+                                                b.astype(np.float32))
+            assert area == pytest.approx(0.0, abs=1e-3)
+
+    def test_two_holes_are_both_cut_out(self):
+        second = np.array([[10, 70], [25, 70], [25, 90], [10, 90]], dtype=np.float32)
+        parts = convex_parts(self.SQUARE, [self.HOLE, second])
+        assert self._area(parts) == pytest.approx(
+            100 * 100 - 20 * 20 - 15 * 20, abs=1e-3)
+        for centre in ((50.0, 50.0), (17.0, 80.0)):
+            assert all(cv2.pointPolygonTest(
+                p.reshape(-1, 1, 2).astype(np.float32), centre, False) < 0
+                for p in parts)
+
+    def test_a_hole_in_a_concave_outline(self):
+        outline = np.array([[0, 0], [100, 0], [100, 40], [40, 40], [40, 100],
+                            [0, 100]], dtype=np.float32)
+        hole = np.array([[10, 10], [30, 10], [30, 30], [10, 30]], dtype=np.float32)
+        parts = convex_parts(outline, [hole])
+        assert self._area(parts) == pytest.approx(
+            abs(cv2.contourArea(outline)) - 400.0, abs=1e-3)
+
+    def test_a_hole_outside_the_outline_is_ignored(self):
+        """It opens no ground, so it must add none either."""
+        outside = np.array([[200, 200], [220, 200], [220, 220]], dtype=np.float32)
+        assert self._area(convex_parts(self.SQUARE, [outside])) == pytest.approx(
+            100 * 100, abs=1e-3)
+
+    def test_a_hole_over_the_edge_cuts_only_the_bite(self):
+        bite = np.array([[90, 40], [120, 40], [120, 60], [90, 60]],
+                        dtype=np.float32)
+        assert self._area(convex_parts(self.SQUARE, [bite])) == pytest.approx(
+            100 * 100 - 10 * 20, abs=1e-3)
+
+    def test_a_degenerate_hole_is_ignored(self):
+        two_points = np.array([[40, 40], [60, 60]], dtype=np.float32)
+        assert self._area(convex_parts(self.SQUARE, [two_points])) == pytest.approx(
+            100 * 100, abs=1e-3)
+
+    def test_winding_of_the_hole_does_not_matter(self):
+        reversed_hole = self.HOLE[::-1].copy()
+        assert self._area(convex_parts(self.SQUARE, [reversed_hole])) == \
+            pytest.approx(self._area(convex_parts(self.SQUARE, [self.HOLE])),
+                          abs=1e-3)
 
 
 class TestMapOutlines:
@@ -622,6 +705,86 @@ class TestSeparation:
             if piece.is_legend:
                 assert M[0, 1] == pytest.approx(0.0, abs=1e-9)
                 assert M[1, 0] == pytest.approx(0.0, abs=1e-9)
+
+
+class TestLegendInAHole:
+    """A hole is ground the map does not cover, so a legend may stand in it."""
+
+    HOLE = [(150, 150), (250, 150), (250, 250), (150, 250)]
+
+    def _map(self, hole=True):
+        piece = _map_piece(400, 400, 200.0, 200.0)
+        piece.apply_crop((0, 0, 400, 400), None, [self.HOLE] if hole else None)
+        return piece
+
+    def _legend(self, x=200.0, y=200.0, rect=(300, 20, 80, 60), rot=0.0):
+        legend = make_legend_piece(_page(), rect, instance=1)
+        legend.x, legend.y = x, y
+        legend.rotation_deg = rot
+        return legend
+
+    def _push(self, pieces):
+        """How far the separation pass moved the legend."""
+        affines = _export_affines(pieces)
+        regions = map_regions([p for p in pieces if not p.is_legend])
+        hulls = [o for o, _ in regions]
+        holes = [h for _, h in regions]
+        for piece, M in zip(pieces, affines):
+            if piece.is_legend:
+                pure = upright_affine(piece.get_affine_matrix(),
+                                      anchor_local(piece, hulls, holes))
+                return float(np.linalg.norm(M[:, 2] - pure[:, 2]))
+        return 0.0
+
+    def test_the_holes_reach_the_geometry(self):
+        rings = map_holes([self._map()])
+        assert len(rings) == 1 and len(rings[0]) == 1
+        np.testing.assert_allclose(rings[0][0], np.array(self.HOLE, np.float32))
+
+    def test_a_legend_in_the_hole_is_not_moved(self):
+        assert self._push([self._map(), self._legend()]) == 0.0
+
+    def test_the_same_legend_is_evicted_without_the_hole(self):
+        """The contrast: on solid map it is pushed off, as it always was."""
+        assert self._push([self._map(hole=False), self._legend()]) > 0.0
+
+    def test_the_obstacles_leave_the_hole_open(self):
+        regions = map_regions([self._map()])
+        parts = [t for o, hs in regions for t in convex_parts(o, hs)]
+        for part in parts:
+            assert cv2.pointPolygonTest(
+                part.reshape(-1, 1, 2).astype(np.float32), (200.0, 200.0),
+                False) < 0
+
+    def test_the_legend_stays_in_the_hole(self):
+        pieces = [self._map(), self._legend()]
+        affines = _export_affines(pieces)
+        shape = _outline_world(pieces[-1], affines[-1])
+        assert shape[:, 0].min() >= 150.0 and shape[:, 0].max() <= 250.0
+        assert shape[:, 1].min() >= 150.0 and shape[:, 1].max() <= 250.0
+
+    def test_the_anchor_pivots_on_the_hole_rim(self):
+        pieces = [self._map(), self._legend(rot=20.0)]
+        anchor, target = anchor_pair(pieces[-1], pieces)
+        rim = np.array(self.HOLE, dtype=np.float32)
+        assert float(np.linalg.norm(target - nearest_map_point(target, [rim]))) \
+            == pytest.approx(0.0, abs=1e-3)
+        assert float(np.linalg.norm(anchor - target)) < 60.0
+
+    def test_a_rotated_legend_comes_out_upright(self):
+        pieces = [self._map(), self._legend(rot=20.0)]
+        M = _export_affines(pieces)[-1]
+        assert M[0, 1] == pytest.approx(0.0, abs=1e-9)
+        assert M[1, 0] == pytest.approx(0.0, abs=1e-9)
+
+    def test_a_legend_too_big_for_the_hole_is_still_pushed_out(self):
+        """It cannot fit, so the shortest way clear leads out of the page."""
+        pieces = [self._map(), self._legend(rect=(0, 0, 200, 150))]
+        affines = _export_affines(pieces)
+        shape = _outline_world(pieces[-1], affines[-1])
+        assert _overlap_map(shape, [o for o, _ in map_regions(pieces[:1])]) \
+            < 200.0 * 150.0
+        assert self._push(pieces) > 0.0
 
 
 class TestRayOverlapInterval:

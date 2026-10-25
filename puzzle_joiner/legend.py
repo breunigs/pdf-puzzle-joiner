@@ -117,8 +117,14 @@ def transformed_outline(piece: PuzzlePiece, M: np.ndarray) -> np.ndarray:
     return cv2.transform(pts, M.astype(np.float32)).reshape(-1, 2)
 
 
-def map_outlines(pieces) -> list:
-    """Each non-legend piece's outline in world coords. [] without a map.
+def transformed_holes(piece: PuzzlePiece, M: np.ndarray) -> list:
+    """A piece's hole rings in world coords, as a list of Nx2 arrays."""
+    return [cv2.transform(ring.reshape(-1, 1, 2), M.astype(np.float32)).reshape(-1, 2)
+            for ring in piece.get_hole_outlines()]
+
+
+def map_regions(pieces) -> list:
+    """Each non-legend piece as (outline, holes) in world coords. [] without a map.
 
     Outlines, and not hulls. One hull over the whole map fills in every bend of
     the road it follows; a hull per page still came out two to three times the
@@ -126,24 +132,48 @@ def map_outlines(pieces) -> list:
     to 120 m from the map they belong to, having been moved as much as 250 m to
     get there. A legend only has to clear the map, so the map is what it is
     measured against.
+
+    A hole is ground the piece does not cover, so it is not map either, and a
+    legend may sit in one. Holes stay paired with the piece they were cut from
+    rather than pooled: where two pages overlap, one page's hole can be covered
+    by the other's pixels, and only the pairing can tell.
     """
-    return [transformed_outline(p, p.get_affine_matrix())
-            for p in pieces
-            if not p.is_legend and len(p.get_outline_points()) >= 3]
+    out = []
+    for p in pieces:
+        if p.is_legend or len(p.get_outline_points()) < 3:
+            continue
+        M = p.get_affine_matrix()
+        out.append((transformed_outline(p, M), transformed_holes(p, M)))
+    return out
 
 
-def convex_parts(polygon: np.ndarray) -> list:
-    """A simple polygon split into triangles, by ear clipping.
+def map_outlines(pieces) -> list:
+    """Each non-legend piece's outline in world coords. [] without a map."""
+    return [outline for outline, _ in map_regions(pieces)]
+
+
+def map_holes(pieces) -> list:
+    """Each non-legend piece's holes in world coords, aligned with map_outlines."""
+    return [holes for _, holes in map_regions(pieces)]
+
+
+def convex_parts(polygon: np.ndarray, holes=()) -> list:
+    """A simple polygon, less its holes, split into convex pieces.
 
     `_ray_overlap_interval` clips a ray against a Minkowski difference and
-    needs both shapes convex. A triangle always is, and together they cover the
-    outline exactly, so nothing is fattened to buy that convexity.
+    needs both shapes convex. Whichever way the pieces are cut they cover the
+    region exactly, so nothing is fattened to buy that convexity.
+
+    Without holes that is ear clipping, and the pieces are triangles. With
+    them it is `_slab_parts`, and they are trapezoids. The hole is left
+    uncovered either way, which is what lets a legend stand in it.
     """
-    pts = [(float(x), float(y)) for x, y in polygon]
-    if len(pts) > 1 and pts[0] == pts[-1]:
-        pts.pop()
+    pts = _ring_list(polygon)
     if len(pts) < 3:
         return []
+    rings = [r for r in (_ring_list(h) for h in holes) if len(r) >= 3]
+    if rings:
+        return _slab_parts(pts, rings)
     if _signed_area(pts) < 0.0:
         pts.reverse()
 
@@ -177,6 +207,67 @@ def convex_parts(polygon: np.ndarray) -> list:
     return triangles
 
 
+def _ring_list(polygon) -> list:
+    """A polygon as a list of (x, y) floats, without a repeated closing point."""
+    pts = [(float(x), float(y)) for x, y in polygon]
+    if len(pts) > 1 and pts[0] == pts[-1]:
+        pts.pop()
+    return pts
+
+
+def _slab_parts(outer: list, holes: list) -> list:
+    """A holed polygon as convex trapezoids, cut along vertical slabs.
+
+    Bridging each hole into the outline and ear clipping the result is the
+    usual move, but two bridges can meet at a vertex and hand the ear clipping
+    a polygon it cannot read — measured as triangles overlapping each other and
+    the hole covered twice over. Slabs need no visibility reasoning at all.
+
+    Between two neighbouring vertex x no vertex exists, so the edges crossing
+    that slab are fixed and their y vary linearly: every other crossing opens a
+    covered interval and the next closes it, which makes each interval exactly
+    one trapezoid. Pairing the crossings by parity is also what gets a hole
+    overlapping the outline's edge right — the bite is cut, and the part of the
+    hole hanging outside adds nothing, since only intervals inside the outline
+    are kept.
+    """
+    rings = [outer] + holes
+    edges = [(a, b) for ring in rings
+             for a, b in zip(ring, ring[1:] + ring[:1])
+             if a[0] != b[0]]
+    xs = sorted({p[0] for ring in rings for p in ring})
+    contour = np.array(outer, dtype=np.float32).reshape(-1, 1, 2)
+    parts = []
+    for left, right in zip(xs, xs[1:]):
+        if right - left < 1e-12:
+            continue
+        mid = (left + right) / 2.0
+        crossings = []
+        for a, b in edges:
+            if (a[0] <= mid) == (b[0] <= mid):
+                continue
+            t = (mid - a[0]) / (b[0] - a[0])
+            crossings.append((a[1] + t * (b[1] - a[1]), (a, b)))
+        crossings.sort(key=lambda c: c[0])
+        for i in range(0, len(crossings) - 1, 2):
+            lo, hi = crossings[i], crossings[i + 1]
+            centre = (mid, (lo[0] + hi[0]) / 2.0)
+            if cv2.pointPolygonTest(contour, centre, False) < 0:
+                continue        # a hole reaching past the outline, not covered
+            quad = np.array([[left, _edge_y(lo[1], left)],
+                             [right, _edge_y(lo[1], right)],
+                             [right, _edge_y(hi[1], right)],
+                             [left, _edge_y(hi[1], left)]], dtype=np.float32)
+            parts.append(quad)
+    return parts
+
+
+def _edge_y(edge, x: float) -> float:
+    """Where an edge sits at `x`. The edge spans the slab, so this interpolates."""
+    a, b = edge
+    return a[1] + (x - a[0]) * (b[1] - a[1]) / (b[0] - a[0])
+
+
 def _signed_area(pts) -> float:
     return sum((pts[i][0] * pts[(i + 1) % len(pts)][1]
                 - pts[(i + 1) % len(pts)][0] * pts[i][1])
@@ -201,14 +292,53 @@ def _contours(hulls):
     return [h.reshape(-1, 1, 2).astype(np.float32) for h in hulls]
 
 
-def _depth_in_map(point, contours) -> float:
+def _regions(hulls, holes=None) -> list:
+    """Each usable outline paired with its holes, as contours for the depth test.
+
+    Holes are matched to outlines by position, and an outline dropped for having
+    too few points takes its holes with it, so the two cannot drift apart.
+    """
+    hulls = list(hulls or [])
+    holes = list(holes or [])
+    holes += [()] * max(0, len(hulls) - len(holes))
+    return [(h.reshape(-1, 1, 2).astype(np.float32), _contours(_usable_hulls(hs)))
+            for h, hs in zip(hulls, holes)
+            if h is not None and len(h) >= 3]
+
+
+def _boundaries(hulls, holes=None) -> list:
+    """Every edge a legend can be measured against: outlines and hole rims both.
+
+    For a distance to the map's edge a hole rim is simply more edge, so the two
+    need no telling apart here — only the depth test cares which side is which.
+    """
+    bounds = _usable_hulls(hulls or [])
+    for rings in (holes or []):
+        bounds.extend(_usable_hulls(rings or []))
+    return bounds
+
+
+def _region_depth(point, region) -> float:
+    """Signed distance into one piece, counting its holes as not being it."""
+    outer, holes = region
+    depth = cv2.pointPolygonTest(outer, point, True)
+    for hole in holes:
+        d = cv2.pointPolygonTest(hole, point, True)
+        if d >= 0:
+            return -d       # inside the hole, so off this piece by the rim gap
+        depth = min(depth, -d)
+    return depth
+
+
+def _depth_in_map(point, regions) -> float:
     """Signed distance into the map: positive inside any piece, else negative.
 
     Taking the maximum is what makes a list of pieces behave as one map — a
     point inside any of them is inside, and outside them all the largest value
-    is the one nearest a boundary.
+    is the one nearest a boundary. A point in a hole is inside that piece's
+    outline and still outside the map, unless another piece covers the hole.
     """
-    return max(cv2.pointPolygonTest(c, point, True) for c in contours)
+    return max(_region_depth(point, r) for r in regions)
 
 
 def _densify(pts: np.ndarray, per_edge: int = _ANCHOR_SAMPLES) -> np.ndarray:
@@ -221,24 +351,27 @@ def _densify(pts: np.ndarray, per_edge: int = _ANCHOR_SAMPLES) -> np.ndarray:
     return np.vstack(edges).astype(np.float32)
 
 
-def anchor_local(legend: PuzzlePiece, hulls) -> np.ndarray:
+def anchor_local(legend: PuzzlePiece, hulls, holes=None) -> np.ndarray:
     """The legend-local point to pivot on: the one nearest the assembled map.
 
     Falls back to the centre of the legend's outline when there is no map.
     Distances are measured in canvas space; the export's global rotation is
     rigid, so the winning point is the same one in export space.
+
+    For a legend standing in a hole the nearest map edge is the hole's rim, so
+    the pivot lands against the rim and the uprighting swings the legend about
+    a point inside the hole.
     """
     local = legend.get_outline_points()
-    hulls = _usable_hulls(hulls or [])
-    if not hulls:
+    regions = _regions(hulls, holes)
+    if not regions:
         return local.mean(axis=0)
     dense = _densify(local)
     M = legend.get_affine_matrix().astype(np.float32)
     world = cv2.transform(dense.reshape(-1, 1, 2), M).reshape(-1, 2)
-    contours = _contours(hulls)
     # Depth is positive inside the map, so negating orders the candidates as:
     # deepest inside, then nearest outside.
-    dists = [-_depth_in_map((float(px), float(py)), contours)
+    dists = [-_depth_in_map((float(px), float(py)), regions)
              for px, py in world]
     return dense[int(np.argmin(dists))]
 
@@ -285,32 +418,35 @@ def anchor_pair(legend: PuzzlePiece, pieces) -> tuple:
 
     Used by the canvas to show which point the export will pivot on.
     """
-    hulls = map_outlines(pieces)
-    if not hulls:
+    regions = map_regions(pieces)
+    if not regions:
         return None
-    local = anchor_local(legend, hulls)
+    hulls = [outline for outline, _ in regions]
+    holes = [rings for _, rings in regions]
+    local = anchor_local(legend, hulls, holes)
     M = legend.get_affine_matrix().astype(np.float32)
     world = cv2.transform(local.reshape(1, 1, 2).astype(np.float32), M).reshape(2)
-    return world, nearest_map_point(world, hulls)
+    return world, nearest_map_point(world, _boundaries(hulls, holes))
 
 
-def _outward_direction(anchor_world, hulls, legend_pts) -> tuple:
+def _outward_direction(anchor_world, hulls, legend_pts, holes=None) -> tuple:
     """(unit vector away from the map, whether the legend starts on top of it).
 
     Normally that is the direction from the map's nearest point out to the
     anchor. When the anchor is *inside* the map the legend already overlaps it,
     and the shortest way clear is towards the nearest edge — the opposite sign.
     """
-    hulls = _usable_hulls(hulls or [])
-    if hulls:
+    regions = _regions(hulls, holes)
+    bounds = _boundaries(hulls, holes)
+    if regions:
         point = (float(anchor_world[0]), float(anchor_world[1]))
-        inside = _depth_in_map(point, _contours(hulls)) >= 0
-        near = nearest_map_point(anchor_world.astype(np.float32), hulls)
+        inside = _depth_in_map(point, regions) >= 0
+        near = nearest_map_point(anchor_world.astype(np.float32), bounds)
         away = (near - anchor_world) if inside else (anchor_world - near)
         length = float(np.linalg.norm(away))
         if length > 1e-6:
             return away / length, inside
-        away = legend_pts.mean(axis=0) - np.vstack(hulls).mean(axis=0)
+        away = legend_pts.mean(axis=0) - np.vstack(bounds).mean(axis=0)
         length = float(np.linalg.norm(away))
         if length > 1e-6:
             return away / length, inside
@@ -355,13 +491,37 @@ def _ray_overlap_interval(moving, static, direction):
     return t_lo, t_hi
 
 
-def _clear_distance(moving, obstacles, direction) -> float:
-    """Smallest t >= 0 putting `moving + t*direction` clear of every obstacle."""
+def _perp_extent(points, perp) -> tuple:
+    """A shape's extent across the ray, as (min, max) of its projection."""
+    proj = points @ perp
+    return float(proj.min()), float(proj.max())
+
+
+def _clear_distance(moving_parts, obstacles, direction) -> float:
+    """Smallest t >= 0 putting every part of the mover clear of every obstacle.
+
+    `moving_parts` is a list because the mover must be convex for the ray
+    clipping, and a lassoed legend need not be. One convex piece at a time keeps
+    the maths exact, where a hull over the lot would have the legend shoved out
+    of ground its own outline never reached — which matters for a legend that
+    only just fits where it stands.
+    """
+    # Sideways extents first. Translating along the ray does not change what a
+    # shape covers across it, so two shapes whose sideways extents miss can
+    # never meet, whatever t — and the exact clipping need not be run at all.
+    # That is most of the pairs: a legend is narrow and the map it sits under
+    # is long.
+    perp = np.array([-direction[1], direction[0]])
+    bands = [(m, _perp_extent(m, perp)) for m in moving_parts]
     spans = []
     for obstacle in obstacles:
-        span = _ray_overlap_interval(moving, obstacle, direction)
-        if span is not None and span[1] >= 0:
-            spans.append(span)
+        o_lo, o_hi = _perp_extent(obstacle, perp)
+        for moving, (lo, hi) in bands:
+            if o_hi < lo - 1e-9 or o_lo > hi + 1e-9:
+                continue
+            span = _ray_overlap_interval(moving, obstacle, direction)
+            if span is not None and span[1] >= 0:
+                spans.append(span)
     t = 0.0
     moved = True
     while moved:
@@ -412,36 +572,60 @@ def separate_legends(pieces, affines, anchors) -> list:
     if not indices:
         return affines
     result = list(affines)
-    outlines = _usable_hulls(transformed_outline(p, M)
-                             for p, M in zip(pieces, affines) if not p.is_legend)
-    # Outlines answer "how far from the map"; their triangles are what the ray
-    # clipping can actually work against.
-    hulls = outlines
-    shapes = {i: transformed_hull([(pieces[i], affines[i])]).astype(np.float64)
+    regions = [(transformed_outline(p, M), transformed_holes(p, M))
+               for p, M in zip(pieces, affines) if not p.is_legend]
+    regions = [(o, h) for o, h in regions if o is not None and len(o) >= 3]
+    hulls = [o for o, _ in regions]
+    holes = [h for _, h in regions]
+    # Outlines and hole rims answer "how far from the map"; the triangles of an
+    # outline less its holes are what the ray clipping can work against, and
+    # they leave a hole open for a legend to stand in.
+    bounds = _boundaries(hulls, holes)
+    points = {i: transformed_outline(pieces[i], affines[i]).astype(np.float64)
               for i in indices}
+    parts = {i: _convex_cover(points[i]) for i in indices}
 
     def rank(i):
-        pts = shapes[i]
-        if not hulls:
+        if not bounds:
             return (0.0, pieces[i].legend_instance)
-        gap = min(float(np.linalg.norm(p - nearest_map_point(p, hulls)))
-                  for p in pts.astype(np.float32))
+        gap = min(float(np.linalg.norm(p - nearest_map_point(p, bounds)))
+                  for p in points[i].astype(np.float32))
         return (gap, pieces[i].legend_instance)
 
-    obstacles = [t.astype(np.float64) for o in outlines for t in convex_parts(o)]
+    obstacles = [t.astype(np.float64)
+                 for o, hs in regions for t in convex_parts(o, hs)]
     for i in sorted(indices, key=rank):
-        moving = shapes[i]
+        moving = parts[i]
         anchor_world = result[i] @ np.array([anchors[i][0], anchors[i][1], 1.0])
-        outward, on_the_map = _outward_direction(anchor_world, hulls, moving)
+        outward, on_the_map = _outward_direction(
+            anchor_world, hulls, points[i], holes)
         shift = _separation_shift(moving, obstacles, outward,
                                   allow_reverse=on_the_map)
         if np.any(shift):
             M = result[i].copy()
             M[:, 2] += shift
             result[i] = M
-            moving = moving + shift
-        obstacles.append(moving)
+            moving = [part + shift for part in moving]
+        obstacles.extend(moving)
     return result
+
+
+def _convex_cover(outline) -> list:
+    """An outline as convex pieces: itself when it is convex, else its triangles.
+
+    A legend is usually a rectangle, and a rectangle is its own hull, so the
+    common case costs one shape as before. Only a lassoed legend pays for the
+    triangles, and only there do they buy anything.
+    """
+    pts = np.asarray(outline, dtype=np.float64)
+    if len(pts) < 3:
+        return []
+    hull = cv2.convexHull(pts.astype(np.float32)).reshape(-1, 2)
+    if len(hull) < 3:
+        return []
+    if abs(_signed_area(pts)) >= 0.999 * abs(_signed_area(hull)):
+        return [hull.astype(np.float64)]
+    return [t.astype(np.float64) for t in convex_parts(pts)]
 
 
 def upright_affine(M: np.ndarray, anchor: np.ndarray) -> np.ndarray:

@@ -9,7 +9,7 @@ import tifffile
 
 from . import georef
 from .model import PuzzlePiece
-from .legend import anchor_local, map_outlines, separate_legends, upright_affine
+from .legend import anchor_local, map_regions, separate_legends, upright_affine
 
 TILE = 1024
 # Byte budget for one horizontal band of the canvas. Bands are rendered and
@@ -106,14 +106,16 @@ def _export_affines(pieces, global_transform=None):
     if R3 is None and not legends:
         return base
 
-    hulls = map_outlines(map_pieces) if legends else []
+    regions = map_regions(map_pieces) if legends else []
+    hulls = [outline for outline, _ in regions]
+    holes = [rings for _, rings in regions]
     result = []
     anchors = {}
     for idx, (piece, M) in enumerate(zip(pieces, base)):
         if R3 is not None:
             M = (R3 @ np.vstack([M, [0, 0, 1]]))[:2]
         if piece.is_legend:
-            anchors[idx] = anchor_local(piece, hulls)
+            anchors[idx] = anchor_local(piece, hulls, holes)
             M = upright_affine(M, anchors[idx])
         result.append(M)
     if legends:
