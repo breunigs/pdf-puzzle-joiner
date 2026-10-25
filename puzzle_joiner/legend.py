@@ -30,12 +30,13 @@ SEPARATION_MARGIN = 1.0
 
 def make_legend_piece(source: PuzzlePiece, legend_rect: tuple,
                       lasso_poly: list = None, instance: int = 1,
-                      display_name: str = "") -> PuzzlePiece:
+                      display_name: str = "", lasso_holes: list = None) -> PuzzlePiece:
     """Cut a legend instance out of `source`.
 
-    `legend_rect` and `lasso_poly` are in the source page's full-image pixel
-    coords — the space the cut dialog reports. The result owns its pixels and is
-    positioned over the region it came from, so it starts where the user drew it.
+    `legend_rect`, `lasso_poly` and `lasso_holes` are in the source page's
+    full-image pixel coords — the space the cut dialog reports. The result owns
+    its pixels and is positioned over the region it came from, so it starts
+    where the user drew it.
     """
     x, y, w, h = (int(v) for v in legend_rect)
     piece = PuzzlePiece()
@@ -54,9 +55,12 @@ def make_legend_piece(source: PuzzlePiece, legend_rect: tuple,
         img[:, :, 3] = source._base_alpha[y:y + h, x:x + w]
     piece.image = img
 
-    if lasso_poly:
-        piece.apply_crop((0, 0, w, h),
-                         [(px - x, py - y) for px, py in lasso_poly])
+    if lasso_poly or lasso_holes:
+        piece.apply_crop(
+            (0, 0, w, h),
+            [(px - x, py - y) for px, py in lasso_poly] if lasso_poly else None,
+            [[(px - x, py - y) for px, py in ring] for ring in lasso_holes]
+            if lasso_holes else None)
 
     # Place it where it was cut from, in the source page's own frame.
     M = source.get_affine_matrix()
@@ -83,8 +87,8 @@ def clone_legend_piece(legend: PuzzlePiece, instance: int,
     piece.image = legend.image.copy()
     if legend._base_alpha is not None:
         piece.image[:, :, 3] = legend._base_alpha
-    if legend.lasso_poly is not None:
-        piece.apply_crop(legend.crop_rect, legend.lasso_poly)
+    if legend.has_mask():
+        piece.apply_crop(legend.crop_rect, legend.lasso_poly, legend.lasso_holes)
     else:
         piece.crop_rect = legend.crop_rect
     w, h = piece._cropped_size()

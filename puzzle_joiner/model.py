@@ -9,6 +9,11 @@ from PySide6.QtCore import QRectF
 from PySide6.QtGui import QPixmap, QImage
 
 
+def _ring_to_int(ring) -> np.ndarray:
+    """A polygon ring as the int32 contour `fillPoly` wants."""
+    return np.round(np.array(ring, dtype=np.float64)).astype(np.int32)
+
+
 class PuzzlePiece:
     def __init__(self):
         self.source_path: str = ""
@@ -24,6 +29,9 @@ class PuzzlePiece:
         self.scale: float = 1.0
         self.crop_rect: Optional[tuple] = None  # (x, y, w, h) local unrotated coords
         self.lasso_poly: Optional[list] = None  # [(x, y), ...] same space as crop_rect
+        # Rings punched out of the mask, each in the same space as `lasso_poly`.
+        # A hole only ever subtracts, so it never enlarges the piece's outline.
+        self.lasso_holes: Optional[list] = None  # [[(x, y), ...], ...]
         self._base_alpha: Optional[np.ndarray] = None  # alpha before lasso masking
         self.is_matched: bool = False
         self.is_locked: bool = False
@@ -54,17 +62,27 @@ class PuzzlePiece:
             return f"{base}#legend{self.legend_instance}"
         return base
 
-    def apply_crop(self, crop_rect: Optional[tuple], lasso_poly: Optional[list] = None):
-        """Set the crop rect and optional lasso polygon, refreshing the alpha mask.
+    def apply_crop(self, crop_rect: Optional[tuple], lasso_poly: Optional[list] = None,
+                   lasso_holes: Optional[list] = None):
+        """Set the crop rect, optional lasso and optional holes, refreshing the mask.
 
         Polygon points are in full-image (uncropped, unrotated) pixel coords — the
-        same space as crop_rect, which should hold the polygon's bounding box so
-        that all the rect-based geometry stays valid.
+        same space as crop_rect, which should hold the outer polygon's bounding box
+        so that all the rect-based geometry stays valid. Holes live in that space
+        too, and need no outer lasso: a hole in a plain rect crop is a legitimate
+        cut, and the one a legend gets dropped into.
         """
         self.crop_rect = tuple(crop_rect) if crop_rect is not None else None
         self.lasso_poly = ([(float(x), float(y)) for x, y in lasso_poly]
                            if lasso_poly else None)
+        self.lasso_holes = ([[(float(x), float(y)) for x, y in ring]
+                             for ring in lasso_holes if len(ring) >= 3]
+                            if lasso_holes else None) or None
         self.refresh_lasso_mask()
+
+    def has_mask(self) -> bool:
+        """Whether anything is masked out of the alpha channel."""
+        return self.lasso_poly is not None or self.lasso_holes is not None
 
     def refresh_lasso_mask(self):
         """Rewrite the image's alpha so only pixels inside the lasso are opaque.
@@ -73,19 +91,34 @@ class PuzzlePiece:
         `get_cropped_view()` stays zero-copy. `_base_alpha` keeps the original
         channel — an imported PNG may carry real transparency — which also makes
         the mask recomputable, so repeated vertex edits never degrade pixels.
+
+        Holes are filled into a second mask and taken off as its complement,
+        rather than leaned on `fillPoly`'s even-odd parity: the complement is
+        explicit, and it keeps the antialiased rim a hole deserves instead of
+        the hard edge a zero fill would leave.
         """
         if self.image is None:
             return
-        if self.lasso_poly is None:
+        if not self.has_mask():
             if self._base_alpha is not None:
                 self.image[:, :, 3] = self._base_alpha
                 self._base_alpha = None
             return
         if self._base_alpha is None:
             self._base_alpha = self.image[:, :, 3].copy()
-        mask = np.zeros(self.image.shape[:2], dtype=np.uint8)
-        pts = np.round(np.array(self.lasso_poly, dtype=np.float64)).astype(np.int32)
-        cv2.fillPoly(mask, [pts], 255, lineType=cv2.LINE_AA)
+        if self.lasso_poly is None:
+            mask = np.full(self.image.shape[:2], 255, dtype=np.uint8)
+        else:
+            mask = np.zeros(self.image.shape[:2], dtype=np.uint8)
+            cv2.fillPoly(mask, [_ring_to_int(self.lasso_poly)], 255,
+                         lineType=cv2.LINE_AA)
+        if self.lasso_holes:
+            cut = np.zeros(self.image.shape[:2], dtype=np.uint8)
+            # One call per ring. Handed several at once, `fillPoly` fills them
+            # even-odd, and two overlapping holes would cancel where they meet.
+            for ring in self.lasso_holes:
+                cv2.fillPoly(cut, [_ring_to_int(ring)], 255, lineType=cv2.LINE_AA)
+            mask = np.minimum(mask, 255 - cut)
         self.image[:, :, 3] = np.minimum(self._base_alpha, mask)
 
     def get_cropped_image(self) -> np.ndarray:
@@ -133,8 +166,23 @@ class PuzzlePiece:
         w, h = self._cropped_size()
         if self.lasso_poly is None or not use_lasso:
             return np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype=np.float32)
+        return self._to_local(self.lasso_poly)
+
+    def get_hole_outlines(self, use_lasso: bool = True) -> list:
+        """The holes in piece-local coords, as a list of Nx2 float32 arrays.
+
+        Empty when there are none, and empty for `use_lasso=False`: the uncropped
+        export reduces the mask to the crop rect, so its holes close up with it.
+        """
+        if not self.lasso_holes or not use_lasso:
+            return []
+        return [self._to_local(ring) for ring in self.lasso_holes]
+
+    def _to_local(self, ring) -> np.ndarray:
+        """A full-image ring in piece-local coords, clipped to the cropped size."""
+        w, h = self._cropped_size()
         ox, oy = self.crop_rect[:2] if self.crop_rect is not None else (0, 0)
-        pts = np.array(self.lasso_poly, dtype=np.float32) - np.array([ox, oy], np.float32)
+        pts = np.array(ring, dtype=np.float32) - np.array([ox, oy], np.float32)
         return np.clip(pts, [0, 0], [w, h])
 
     def _cropped_size(self):

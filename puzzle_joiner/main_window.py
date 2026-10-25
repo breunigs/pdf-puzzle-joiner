@@ -688,12 +688,15 @@ class MainWindow(QMainWindow):
             return
         old_crop = piece.crop_rect
         old_lasso = piece.lasso_poly
+        old_holes = piece.lasso_holes
         dlg = CutToolDialog(piece, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         new_crop = dlg.result_crop_rect
         new_lasso = dlg.result_lasso_poly
-        if old_crop == new_crop and old_lasso == new_lasso:
+        new_holes = dlg.result_lasso_holes
+        if (old_crop == new_crop and old_lasso == new_lasso
+                and old_holes == new_holes):
             return
         new_x, new_y = piece.x, piece.y
         # Adjust position so the same image content stays at the same
@@ -722,6 +725,7 @@ class MainWindow(QMainWindow):
             piece, old_crop, old_lasso, piece.x, piece.y,
             new_crop, new_lasso, new_x, new_y,
             sync_fn=self._sync_cropped_piece,
+            old_holes=old_holes, new_holes=new_holes,
         ))
         self.status_bar.showMessage("Crop applied.")
 
@@ -789,6 +793,7 @@ class MainWindow(QMainWindow):
             return
         legend = make_legend_piece(
             page, dlg.result_crop_rect, dlg.result_lasso_poly,
+            lasso_holes=dlg.result_lasso_holes,
             instance=self._next_legend_instance(),
             display_name=self._legend_display_name(page),
         )

@@ -83,7 +83,7 @@ def _window_with_page(tmp_path):
     return window, page
 
 
-def _stub_legend_dialog(monkeypatch, rect, lasso=None):
+def _stub_legend_dialog(monkeypatch, rect, lasso=None, holes=None):
     """Make the cut dialog accept immediately with a fixed region."""
     from PySide6.QtWidgets import QDialog
 
@@ -92,6 +92,7 @@ def _stub_legend_dialog(monkeypatch, rect, lasso=None):
             assert mode == "legend"
             self.result_crop_rect = rect
             self.result_lasso_poly = lasso
+            self.result_lasso_holes = holes
 
         def exec(self):
             return QDialog.DialogCode.Accepted

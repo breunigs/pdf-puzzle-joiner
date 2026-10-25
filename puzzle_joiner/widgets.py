@@ -1553,6 +1553,8 @@ class CropRectItem(QGraphicsPathItem):
 
 _LASSO_HANDLE_SIZE = 9
 _LASSO_CLOSE_DIST = 14   # viewport px within which a click closes the polygon
+_LASSO_COLOR = QColor(255, 80, 80)
+_LASSO_HOLE_COLOR = QColor(80, 200, 255)   # holes, so the two roles are visible
 
 
 class LassoVertexItem(QGraphicsEllipseItem):
@@ -1563,7 +1565,7 @@ class LassoVertexItem(QGraphicsEllipseItem):
     would be destroyed under itself.
     """
 
-    def __init__(self, index: int, midpoint: bool = False):
+    def __init__(self, index: int, midpoint: bool = False, color=None):
         hs = _LASSO_HANDLE_SIZE - (2 if midpoint else 0)
         super().__init__(-hs / 2, -hs / 2, hs, hs)
         self.index = index
@@ -1571,7 +1573,7 @@ class LassoVertexItem(QGraphicsEllipseItem):
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
         fill = QColor(255, 255, 255, 110) if midpoint else QColor(255, 255, 255)
         self.setBrush(QBrush(fill))
-        self.setPen(QPen(QColor(255, 80, 80), 1))
+        self.setPen(QPen(color or _LASSO_COLOR, 1))
         self.setZValue(21)
         self.setCursor(QCursor(Qt.CursorShape.SizeAllCursor))
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
@@ -1581,11 +1583,17 @@ class LassoItem(QGraphicsPathItem):
     """Piecewise-linear lasso: dimmed overlay outside, one draggable knob per point.
 
     Points live in scene coords, which are image pixels in the crop dialog.
+
+    A `hole` ring dims its *inside* rather than its outside, which is what it
+    cuts away. Each ring dims only its own share, so the rings need nothing of
+    each other and the overlays simply add up to the right picture.
     """
 
     def __init__(self, image_rect: QRectF, scene: QGraphicsScene,
-                 points=None, closed=False):
+                 points=None, closed=False, hole=False):
         super().__init__()
+        self.hole = hole
+        self.color = _LASSO_HOLE_COLOR if hole else _LASSO_COLOR
         self.image_rect = QRectF(image_rect)
         self.points = [self._clamp(QPointF(*p) if isinstance(p, tuple) else QPointF(p))
                        for p in (points or [])]
@@ -1599,7 +1607,7 @@ class LassoItem(QGraphicsPathItem):
         self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
 
         self._outline = QGraphicsPathItem(self)
-        pen = QPen(QColor(255, 80, 80), 2)
+        pen = QPen(self.color, 2)
         pen.setStyle(Qt.PenStyle.DashLine)
         pen.setCosmetic(True)
         self._outline.setPen(pen)
@@ -1684,18 +1692,22 @@ class LassoItem(QGraphicsPathItem):
             self._scene.removeItem(h)
         self.handles = []
         for index, midpoint in wanted:
-            h = LassoVertexItem(index, midpoint)
+            h = LassoVertexItem(index, midpoint, self.color)
             self._scene.addItem(h)
             self.handles.append(h)
         self._update_shape()
 
     def _update_shape(self):
-        # Dim everything outside the polygon — only meaningful once closed.
+        # Dim what the ring cuts away: outside an outline, inside a hole. Only
+        # meaningful once closed.
         overlay = QPainterPath()
         if self.closed and len(self.points) >= 3:
-            outer = QPainterPath()
-            outer.addRect(self.image_rect)
-            overlay = outer.subtracted(self._polygon_path())
+            if self.hole:
+                overlay = self._polygon_path()
+            else:
+                outer = QPainterPath()
+                outer.addRect(self.image_rect)
+                overlay = outer.subtracted(self._polygon_path())
         self.setPath(overlay)
 
         outline = QPainterPath()
@@ -1751,9 +1763,11 @@ class CropView(QGraphicsView):
         self._drag_start = None
         self._move_start_rect = None
         self._lasso_index = None
+        self._lasso_ring = None
         self.tool = "rect"  # "rect" or "lasso"
         self.crop_rect_item: CropRectItem | None = None
-        self.lasso_item: LassoItem | None = None
+        self.lasso_item: LassoItem | None = None    # the outline
+        self.lasso_holes: list = []                 # rings punched out of it
         self._image_rect = QRectF()
 
     def set_image_rect(self, r: QRectF):
@@ -1767,9 +1781,11 @@ class CropView(QGraphicsView):
         if tool == "lasso" and self.crop_rect_item is not None:
             self.crop_rect_item.remove_from_scene()
             self.crop_rect_item = None
-        elif tool == "rect" and self.lasso_item is not None:
-            self.lasso_item.remove_from_scene()
+        elif tool == "rect":
+            for ring in self._lasso_rings():
+                ring.remove_from_scene()
             self.lasso_item = None
+            self.lasso_holes = []
 
     def wheelEvent(self, event):
         delta = event.angleDelta().y()
@@ -1788,62 +1804,109 @@ class CropView(QGraphicsView):
                 return True
         return False
 
-    def _hit_lasso_handle(self, event_pos):
-        """Return the lasso knob under a viewport pos, or None."""
-        for item in self.items(event_pos):
-            if isinstance(item, LassoVertexItem):
-                return item
+    def _lasso_rings(self) -> list:
+        """Every lasso ring, the outline first."""
+        rings = [self.lasso_item] if self.lasso_item is not None else []
+        return rings + self.lasso_holes
+
+    def _open_ring(self):
+        """The ring still being drawn, if there is one. At most one can be."""
+        for ring in self._lasso_rings():
+            if not ring.closed:
+                return ring
         return None
 
-    def _near_first_point(self, event_pos) -> bool:
+    def _drop_ring(self, ring):
+        ring.remove_from_scene()
+        if ring is self.lasso_item:
+            self.lasso_item = None
+        elif ring in self.lasso_holes:
+            self.lasso_holes.remove(ring)
+
+    def _hit_lasso_handle(self, event_pos):
+        """Return the (ring, knob) under a viewport pos, or None.
+
+        By ring and index rather than by item: moving a point rebuilds its
+        ring's handle list, so nothing may hold on to a handle — and with
+        several rings, nothing may hold on to a ring either.
+        """
+        for item in self.items(event_pos):
+            if isinstance(item, LassoVertexItem):
+                for ring in self._lasso_rings():
+                    if item in ring.handles:
+                        return ring, item
+        return None
+
+    def _near_first_point(self, event_pos, ring) -> bool:
         """True when a viewport pos is close enough to the first vertex to close."""
-        first = self.lasso_item.first_point() if self.lasso_item else None
+        first = ring.first_point() if ring else None
         if first is None:
             return False
         delta = self.mapFromScene(first) - event_pos
         return delta.manhattanLength() <= _LASSO_CLOSE_DIST
 
+    def _start_vertex_drag(self, ring, handle, scene_pos):
+        index = handle.index
+        if handle.midpoint:
+            index = ring.insert_point(index, scene_pos)
+        self._mode = "lasso_vertex"
+        self._lasso_ring = ring
+        self._lasso_index = index
+
+    def _start_ring(self, scene_pos):
+        """Begin a ring: the first one is the outline, each later one a hole.
+
+        Nothing else a second ring could mean, since the crop rect is the
+        outline's bounding box — so holes need no tool of their own.
+        """
+        if self.lasso_item is None:
+            ring = LassoItem(self._image_rect, self.scene())
+            self.lasso_item = ring
+        else:
+            ring = LassoItem(self._image_rect, self.scene(), hole=True)
+            self.lasso_holes.append(ring)
+        ring.add_point(scene_pos)
+
     def _lasso_press(self, event):
         scene_pos = self.mapToScene(event.pos())
-        lasso = self.lasso_item
-        if lasso is None:
-            self.lasso_item = LassoItem(self._image_rect, self.scene())
-            self.lasso_item.add_point(scene_pos)
-        elif (not lasso.closed and len(lasso.points) >= 3
-                and self._near_first_point(event.pos())):
+        ring = self._open_ring()
+        if ring is None:
+            hit = self._hit_lasso_handle(event.pos())
+            if hit is not None:
+                self._start_vertex_drag(hit[0], hit[1], scene_pos)
+            else:
+                self._start_ring(scene_pos)
+        elif len(ring.points) >= 3 and self._near_first_point(event.pos(), ring):
             # Checked before the knobs: the first vertex has one sitting on it,
             # and closing the shape is what a click there means.
-            lasso.close_shape()
-        elif (handle := self._hit_lasso_handle(event.pos())) is not None:
-            index = handle.index
-            if handle.midpoint:
-                index = lasso.insert_point(index, scene_pos)
-            self._mode = "lasso_vertex"
-            self._lasso_index = index
-        elif not lasso.closed:
-            lasso.add_point(scene_pos)
+            ring.close_shape()
+        elif ((hit := self._hit_lasso_handle(event.pos())) is not None
+                and hit[0] is ring):
+            self._start_vertex_drag(hit[0], hit[1], scene_pos)
+        else:
+            ring.add_point(scene_pos)
         event.accept()
 
     def mouseDoubleClickEvent(self, event):
-        if (self.tool == "lasso" and event.button() == Qt.MouseButton.LeftButton
-                and self.lasso_item is not None and not self.lasso_item.closed):
-            self.lasso_item.close_shape()
+        ring = self._open_ring() if self.tool == "lasso" else None
+        if ring is not None and event.button() == Qt.MouseButton.LeftButton:
+            ring.close_shape()
             event.accept()
         else:
             super().mouseDoubleClickEvent(event)
 
     def keyPressEvent(self, event):
-        if self.tool == "lasso" and self.lasso_item is not None:
+        ring = self._open_ring() if self.tool == "lasso" else None
+        if ring is not None:
             key = event.key()
             if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
-                if self.lasso_item.close_shape():
+                if ring.close_shape():
                     event.accept()
                     return
-            elif key == Qt.Key.Key_Backspace and not self.lasso_item.closed:
-                self.lasso_item.pop_point()
-                if not self.lasso_item.points:
-                    self.lasso_item.remove_from_scene()
-                    self.lasso_item = None
+            elif key == Qt.Key.Key_Backspace:
+                ring.pop_point()
+                if not ring.points:
+                    self._drop_ring(ring)
                 event.accept()
                 return
         super().keyPressEvent(event)
@@ -1856,9 +1919,15 @@ class CropView(QGraphicsView):
             event.accept()
         elif (self.tool == "lasso" and event.button() == Qt.MouseButton.RightButton
                 and self.lasso_item is not None):
-            handle = self._hit_lasso_handle(event.pos())
-            if handle is not None and not handle.midpoint:
-                self.lasso_item.remove_point(handle.index)
+            hit = self._hit_lasso_handle(event.pos())
+            if hit is not None and not hit[1].midpoint:
+                ring = hit[0]
+                # A triangle cannot give up a point, so taking one off a hole
+                # that small deletes the hole. That is the way to get rid of one.
+                if ring.hole and len(ring.points) <= 3:
+                    self._drop_ring(ring)
+                else:
+                    ring.remove_point(hit[1].index)
             event.accept()
         elif self.tool == "lasso" and event.button() == Qt.MouseButton.LeftButton:
             self._lasso_press(event)
@@ -1894,12 +1963,13 @@ class CropView(QGraphicsView):
                 self.verticalScrollBar().value() - delta.y()
             )
             event.accept()
-        elif self._mode == "lasso_vertex" and self.lasso_item is not None:
-            self.lasso_item.set_point(self._lasso_index, self.mapToScene(event.pos()))
+        elif self._mode == "lasso_vertex" and self._lasso_ring is not None:
+            self._lasso_ring.set_point(self._lasso_index, self.mapToScene(event.pos()))
             event.accept()
         elif self.tool == "lasso":
-            if self.lasso_item is not None:
-                self.lasso_item.set_cursor_point(self.mapToScene(event.pos()))
+            ring = self._open_ring()
+            if ring is not None:
+                ring.set_cursor_point(self.mapToScene(event.pos()))
             super().mouseMoveEvent(event)
         elif self._mode == "draw" and self._drag_start is not None:
             scene_pos = self.mapToScene(event.pos())
@@ -1939,6 +2009,7 @@ class CropView(QGraphicsView):
             self._drag_start = None
             self._move_start_rect = None
             self._lasso_index = None
+            self._lasso_ring = None
             self.setCursor(QCursor(Qt.CursorShape.ArrowCursor))
             event.accept()
         else:
@@ -1985,6 +2056,7 @@ class CutToolDialog(QDialog):
         # Results the caller reads after Accepted; the dialog never touches the piece.
         self.result_crop_rect = None if mode == "legend" else piece.crop_rect
         self.result_lasso_poly = None if mode == "legend" else piece.lasso_poly
+        self.result_lasso_holes = None if mode == "legend" else piece.lasso_holes
 
         if mode == "legend":
             self._outline_map_area()
@@ -1993,6 +2065,9 @@ class CutToolDialog(QDialog):
             self.view.tool = "lasso"
             self.view.lasso_item = LassoItem(
                 image_rect, self.scene, points=piece.lasso_poly, closed=True)
+            self.view.lasso_holes = [
+                LassoItem(image_rect, self.scene, points=ring, closed=True, hole=True)
+                for ring in (piece.lasso_holes or [])]
         else:
             if piece.crop_rect:
                 cx, cy, cw, ch = piece.crop_rect
@@ -2048,7 +2123,9 @@ class CutToolDialog(QDialog):
     _LASSO_HINT = ("Click to place points; click the first point, double-click or "
                    "press Enter to close. Backspace undoes the last point. Drag a "
                    "point to correct it, drag a small midpoint to add one, "
-                   "right-click a point to delete it.")
+                   "right-click a point to delete it. Draw again once the outline "
+                   "is closed to punch a hole in it (shown in blue); right-click "
+                   "a point of a three-point hole to drop the hole.")
 
     _LEGEND_HINT = "Select the legend outside the dashed map outline. "
 
@@ -2115,6 +2192,7 @@ class CutToolDialog(QDialog):
                 return
             self.result_crop_rect = None
             self.result_lasso_poly = None
+            self.result_lasso_holes = None
             self.accept()
             return
         crop = self._int_crop(cri.crop_rect)
@@ -2123,6 +2201,7 @@ class CutToolDialog(QDialog):
             return
         self.result_crop_rect = crop
         self.result_lasso_poly = None
+        self.result_lasso_holes = None
         self.accept()
 
     def _apply_lasso(self):
@@ -2132,6 +2211,7 @@ class CutToolDialog(QDialog):
                 return
             self.result_crop_rect = None
             self.result_lasso_poly = None
+            self.result_lasso_holes = None
             self.accept()
             return
         if len(li.points) < 3:
@@ -2145,15 +2225,20 @@ class CutToolDialog(QDialog):
             return
         self.result_crop_rect = crop
         self.result_lasso_poly = li.polygon()
+        # A hole still being drawn has no closed shape to cut, so it is dropped.
+        holes = [ring.polygon() for ring in self.view.lasso_holes
+                 if ring.closed and len(ring.points) >= 3]
+        self.result_lasso_holes = holes or None
         self.accept()
 
     def _reset(self):
         if self.view.crop_rect_item:
             self.view.crop_rect_item.remove_from_scene()
             self.view.crop_rect_item = None
-        if self.view.lasso_item:
-            self.view.lasso_item.remove_from_scene()
-            self.view.lasso_item = None
+        for ring in self.view._lasso_rings():
+            ring.remove_from_scene()
+        self.view.lasso_item = None
+        self.view.lasso_holes = []
         self.view.setFocus()
         self.accept()
 

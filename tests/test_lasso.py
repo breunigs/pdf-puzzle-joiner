@@ -137,6 +137,98 @@ class TestOutlinePoints:
         assert (pts[:, 0] <= 20).all() and (pts[:, 1] <= 20).all()
 
 
+# A square hole in the middle of the 100x80 image.
+HOLE = [(40, 30), (60, 30), (60, 50), (40, 50)]
+
+
+class TestLassoHoles:
+    def test_inside_a_hole_becomes_transparent(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+        alpha = piece.image[:, :, 3]
+        assert alpha[40, 50] == 0          # middle of the hole
+        assert alpha[40, 20] == 255        # left of it, still opaque
+
+    def test_a_hole_needs_no_outer_lasso(self):
+        """A rect crop with a bite out of it is a legitimate cut."""
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+        assert piece.lasso_poly is None
+        assert piece.has_mask()
+        assert (piece.image[0, :, 3] == 255).all()
+
+    def test_a_hole_cuts_into_a_lasso(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), TRIANGLE, [[(5, 5), (25, 5), (5, 25)]])
+        alpha = piece.image[:, :, 3]
+        assert alpha[8, 8] == 0            # in the hole
+        assert alpha[40, 20] == 255        # in the lasso, outside the hole
+        assert alpha[70, 90] == 0          # outside the lasso
+
+    def test_hole_rim_is_antialiased(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None,
+                         [[(40, 30), (61, 30), (50, 51)]])
+        alpha = piece.image[:, :, 3]
+        assert ((alpha > 0) & (alpha < 255)).any(), "expected a graded rim"
+
+    def test_overlapping_holes_do_not_cancel(self):
+        """Filled in one call, even-odd parity would restore the overlap."""
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None,
+                         [HOLE, [(50, 30), (70, 30), (70, 50), (50, 50)]])
+        assert piece.image[40, 55, 3] == 0
+
+    def test_clearing_the_holes_restores_original_alpha(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+        piece.apply_crop((0, 0, 100, 80), None, None)
+        assert (piece.image[:, :, 3] == 255).all()
+        assert piece._base_alpha is None
+
+    def test_repeated_edits_do_not_degrade_pixels(self):
+        piece = _make_piece()
+        for _ in range(3):
+            piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+            piece.apply_crop((0, 0, 100, 80), None,
+                             [[(10, 10), (20, 10), (20, 20), (10, 20)]])
+        alpha = piece.image[:, :, 3]
+        assert alpha[15, 15] == 0
+        assert alpha[40, 50] == 255, "the old hole must have closed up again"
+
+    def test_degenerate_rings_are_dropped(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [[(10, 10), (20, 20)]])
+        assert piece.lasso_holes is None
+        assert not piece.has_mask()
+
+    def test_matching_ignores_the_holes(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+        assert (piece.get_match_image()[:, :, 3] == 255).all()
+
+    def test_holes_do_not_change_the_outline(self):
+        """The outline is what the export sizes to, and a hole never enlarges it."""
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), TRIANGLE, [HOLE])
+        np.testing.assert_allclose(
+            piece.get_outline_points(),
+            np.array(TRIANGLE, dtype=np.float32))
+
+    def test_hole_outlines_are_relative_to_the_crop_origin(self):
+        piece = _make_piece()
+        piece.apply_crop((10, 20, 40, 30), None, [[(20, 25), (40, 25), (40, 45)]])
+        rings = piece.get_hole_outlines()
+        assert len(rings) == 1
+        np.testing.assert_allclose(
+            rings[0], np.array([[10, 5], [30, 5], [30, 25]], dtype=np.float32))
+
+    def test_the_uncropped_export_sees_no_holes(self):
+        piece = _make_piece()
+        piece.apply_crop((0, 0, 100, 80), None, [HOLE])
+        assert piece.get_hole_outlines(use_lasso=False) == []
+
+
 class TestCropCommand:
     def test_undo_restores_crop_lasso_and_position(self):
         piece = _make_piece()
@@ -159,6 +251,19 @@ class TestCropCommand:
         assert (piece.x, piece.y) == (50.0, 40.0)
         assert (piece.image[:, :, 3] == 255).all()
         assert synced == [piece, piece]
+
+    def test_undo_restores_the_holes(self):
+        piece = _make_piece()
+        cmd = CropCommand(
+            piece, (0, 0, 100, 80), None, 0.0, 0.0,
+            (0, 0, 100, 80), None, 0.0, 0.0,
+            new_holes=[HOLE],
+        )
+        cmd.redo()
+        assert piece.image[40, 50, 3] == 0
+        cmd.undo()
+        assert piece.lasso_holes is None
+        assert (piece.image[:, :, 3] == 255).all()
 
 
 @pytest.fixture(scope="module")
@@ -454,6 +559,142 @@ class TestCropViewLassoInteraction:
         dlg.close()
 
 
+class TestCropViewHoleInteraction:
+    """Once the outline is closed, drawing again punches a hole in it."""
+
+    def _outline(self, view, points=((10, 10), (190, 10), (190, 150), (10, 150))):
+        view.lasso_item = LassoItem(QRectF(0, 0, 200, 160), view.scene(),
+                                    points=list(points), closed=True)
+
+    def _click(self, view, x, y):
+        vp = view.mapFromScene(QPointF(x, y))
+        _press(view, vp.x(), vp.y())
+        _release(view, vp.x(), vp.y())
+
+    def test_drawing_after_the_outline_starts_a_hole(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        for x, y in [(50, 50), (80, 50), (80, 80)]:
+            self._click(view, x, y)
+        assert len(view.lasso_holes) == 1
+        assert view.lasso_holes[0].hole
+        assert [(round(p.x()), round(p.y())) for p in view.lasso_holes[0].points] \
+            == [(50, 50), (80, 50), (80, 80)]
+        assert view.lasso_item.polygon()[0] == (10, 10), "outline untouched"
+
+    def test_a_hole_closes_on_its_own_first_point(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        for x, y in [(50, 50), (80, 50), (80, 80), (50, 50)]:
+            self._click(view, x, y)
+        assert view.lasso_holes[0].closed
+        assert len(view.lasso_holes[0].points) == 3
+
+    def test_a_second_hole_follows_the_first(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        for x, y in [(50, 50), (80, 50), (80, 80), (50, 50)]:
+            self._click(view, x, y)
+        for x, y in [(100, 50), (130, 50), (130, 80), (100, 50)]:
+            self._click(view, x, y)
+        assert len(view.lasso_holes) == 2
+        assert all(ring.closed for ring in view.lasso_holes)
+
+    def test_dragging_a_hole_vertex_moves_only_that_hole(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        view.lasso_holes = [LassoItem(QRectF(0, 0, 200, 160), view.scene(),
+                                      points=[(50, 50), (80, 50), (80, 80)],
+                                      closed=True, hole=True)]
+        start = view.mapFromScene(QPointF(80, 50))
+        _press(view, start.x(), start.y())
+        assert view._mode == "lasso_vertex"
+        assert view._lasso_ring is view.lasso_holes[0]
+        end = view.mapFromScene(QPointF(100, 60))
+        _move(view, end.x(), end.y())
+        _release(view, end.x(), end.y())
+        assert view.lasso_holes[0].polygon()[1] == (100, 60)
+        assert view.lasso_item.polygon() == [(10, 10), (190, 10), (190, 150), (10, 150)]
+
+    def test_right_click_drops_a_three_point_hole(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        view.lasso_holes = [LassoItem(QRectF(0, 0, 200, 160), view.scene(),
+                                      points=[(50, 50), (80, 50), (80, 80)],
+                                      closed=True, hole=True)]
+        vp = view.mapFromScene(QPointF(80, 50))
+        _press(view, vp.x(), vp.y(), button="right")
+        assert view.lasso_holes == []
+        assert view.lasso_item is not None
+
+    def test_backspace_abandons_an_unfinished_hole(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        self._click(view, 50, 50)
+        _key(view, Qt.Key.Key_Backspace)
+        assert view.lasso_holes == []
+        assert view.lasso_item is not None, "the outline must survive"
+
+    def test_apply_reports_the_holes(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        view.lasso_holes = [LassoItem(QRectF(0, 0, 200, 160), view.scene(),
+                                      points=[(50, 50), (80, 50), (80, 80)],
+                                      closed=True, hole=True)]
+        dialog._apply()
+        assert dialog.result_crop_rect == (10, 10, 180, 140)
+        assert dialog.result_lasso_holes == [[(50, 50), (80, 50), (80, 80)]]
+
+    def test_an_unfinished_hole_is_dropped_on_apply(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        self._click(view, 50, 50)
+        self._click(view, 80, 50)
+        dialog._apply()
+        assert dialog.result_lasso_holes is None
+        assert dialog.result() == QDialog.DialogCode.Accepted
+
+    def test_switching_to_rect_discards_the_holes(self, dialog):
+        view = dialog.view
+        dialog._set_tool("lasso")
+        self._outline(view)
+        view.lasso_holes = [LassoItem(QRectF(0, 0, 200, 160), view.scene(),
+                                      points=[(50, 50), (80, 50), (80, 80)],
+                                      closed=True, hole=True)]
+        dialog._set_tool("rect")
+        assert view.lasso_holes == []
+        assert view.lasso_item is None
+
+    def test_existing_holes_are_restored_for_editing(self, qapp):
+        piece = _make_piece(200, 160)
+        piece.apply_crop((10, 10, 80, 60), [(10, 10), (90, 10), (90, 70)],
+                         [[(20, 20), (40, 20), (40, 40)]])
+        dlg = CutToolDialog(piece)
+        assert len(dlg.view.lasso_holes) == 1
+        assert dlg.view.lasso_holes[0].hole
+        assert dlg.view.lasso_holes[0].closed
+        assert dlg.view.lasso_holes[0].polygon() == [(20, 20), (40, 20), (40, 40)]
+        dlg.close()
+
+    def test_a_hole_dims_its_inside(self):
+        """Each ring dims only what it cuts away, so the overlays add up."""
+        scene = QGraphicsScene()
+        hole = LassoItem(QRectF(0, 0, 100, 80), scene,
+                         points=[(10, 10), (50, 10), (50, 50)], hole=True,
+                         closed=True)
+        assert hole.path().contains(QPointF(20, 15))
+        assert not hole.path().contains(QPointF(90, 70))
+        hole.remove_from_scene()
+
+
 class TestOnCutIntegration:
     """The cut tool must go through the undo stack and refresh every cached pixmap."""
 
@@ -465,7 +706,7 @@ class TestOnCutIntegration:
         win._add_piece_from_array(img, "/tmp/page_0.png", 0)
         return win
 
-    def _patch_dialog(self, monkeypatch, crop, poly):
+    def _patch_dialog(self, monkeypatch, crop, poly, holes=None):
         import puzzle_joiner.main_window as mw
 
         class FakeDialog:
@@ -473,6 +714,7 @@ class TestOnCutIntegration:
                 self.piece = piece
                 self.result_crop_rect = crop
                 self.result_lasso_poly = poly
+                self.result_lasso_holes = holes
 
             def exec(self):
                 return QDialog.DialogCode.Accepted

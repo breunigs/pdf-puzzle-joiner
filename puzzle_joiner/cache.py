@@ -80,6 +80,9 @@ def save_layout(cache_dir: str, pieces, snap_pairs=None, georef_method=None) -> 
             "lasso_poly": ([list(p) for p in piece.lasso_poly]
                            if piece.lasso_poly is not None else None),
         }
+        if piece.lasso_holes:
+            entry["lasso_holes"] = [[list(p) for p in ring]
+                                    for ring in piece.lasso_holes]
         if piece.gcps:
             entry["gcps"] = [list(g) for g in piece.gcps]
         if piece.is_legend:
@@ -168,10 +171,11 @@ def load_layout(cache_dir: str, pieces):
         piece.is_locked = e.get("is_locked", False)
         piece.gcps = [tuple(g) for g in e.get("gcps", [])]
         saved_crop = e.get("crop_rect")
-        if saved_crop is not None:
+        saved_holes = e.get("lasso_holes")
+        if saved_crop is not None or saved_holes:
             # A lasso always carries its bounding box as the crop rect, so it is
-            # restored together with one.
-            piece.apply_crop(saved_crop, e.get("lasso_poly"))
+            # restored together with one. Holes need no crop of their own.
+            piece.apply_crop(saved_crop, e.get("lasso_poly"), saved_holes)
         applied = True
     return applied, raw_snap_pairs
 

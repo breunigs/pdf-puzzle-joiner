@@ -421,8 +421,7 @@ def _lassos_lifted(pieces):
     pixels, so the mask is lifted here instead of the pixels being copied, and
     recomputed from `_base_alpha` afterwards.
     """
-    lifted = [p for p in pieces
-              if p.lasso_poly is not None and p._base_alpha is not None]
+    lifted = [p for p in pieces if p.has_mask() and p._base_alpha is not None]
     for piece in lifted:
         piece.image[:, :, 3] = piece._base_alpha
     try:

@@ -453,6 +453,39 @@ class TestLegendPersistence:
         assert rebuilt.lasso_poly == legend.lasso_poly
         assert rebuilt.image[55, 75, 3] == 0
 
+    def test_holes_round_trip(self, tmp_path):
+        page = _page()
+        page.apply_crop((0, 0, 400, 300), None,
+                        [[(100, 100), (200, 100), (200, 200), (100, 200)]])
+        save_layout(str(tmp_path), [page], [])
+
+        rebuilt = _page()
+        load_layout(str(tmp_path), [rebuilt])
+        assert rebuilt.lasso_holes == page.lasso_holes
+        assert rebuilt.image[150, 150, 3] == 0
+
+    def test_a_layout_without_holes_still_loads(self, tmp_path):
+        """Old layout files carry no hole key at all."""
+        page = _page()
+        page.apply_crop((10, 10, 100, 100), None)
+        save_layout(str(tmp_path), [page], [])
+        rebuilt = _page()
+        assert load_layout(str(tmp_path), [rebuilt])[0]
+        assert rebuilt.lasso_holes is None
+        assert rebuilt.crop_rect == (10, 10, 100, 100)
+
+    def test_holes_on_a_legend_round_trip(self, tmp_path):
+        page = _page()
+        legend = make_legend_piece(
+            page, (300, 20, 80, 60),
+            lasso_holes=[[(320, 40), (360, 40), (360, 60), (320, 60)]], instance=1)
+        save_layout(str(tmp_path), [page, legend], [])
+
+        rebuilt = make_legend_piece(page, (300, 20, 80, 60), None, instance=1)
+        load_layout(str(tmp_path), [page, rebuilt])
+        assert rebuilt.lasso_holes == legend.lasso_holes
+        assert rebuilt.image[30, 40, 3] == 0
+
     def test_snap_pairs_use_layout_keys(self, tmp_path):
         a = _page(name="page_0001.png")
         b = _page(name="page_0002.png")
