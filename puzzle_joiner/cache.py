@@ -58,11 +58,13 @@ def _layout_path(cache_dir: str) -> str:
     return os.path.join(cache_dir, "layout.json")
 
 
-def save_layout(cache_dir: str, pieces, snap_pairs=None, georef_method=None) -> None:
+def save_layout(cache_dir: str, pieces, snap_pairs=None, georef_method=None,
+                veloroute_article=None) -> None:
     """Save piece layout state, snap pairs and georeferencing to cache dir.
 
     The cache dir is per input PDF, so the georeference method stored here is
-    too — one document's pages are georeferenced the same way.
+    too — one document's pages are georeferenced the same way. The same goes
+    for the veloroute article: one document is one article's map.
     """
     if not cache_dir:
         return
@@ -98,6 +100,8 @@ def save_layout(cache_dir: str, pieces, snap_pairs=None, georef_method=None) -> 
     data = {"pieces": entries}
     if georef_method:
         data["georef_method"] = georef_method
+    if veloroute_article:
+        data["veloroute_article"] = veloroute_article
     if snap_pairs:
         data["snap_pairs"] = [
             [a.layout_key(), b.layout_key()] for a, b in snap_pairs
@@ -133,6 +137,11 @@ def _read_layout(cache_dir: str):
 def load_georef_method(cache_dir: str):
     """The georeference method saved for this document, or None if unset."""
     return _read_raw(cache_dir).get("georef_method")
+
+
+def load_veloroute_article(cache_dir: str):
+    """The veloroute article saved for this document, or None if unset."""
+    return _read_raw(cache_dir).get("veloroute_article")
 
 
 def load_legends(cache_dir: str) -> list:

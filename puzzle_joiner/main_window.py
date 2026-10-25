@@ -2,6 +2,7 @@ import math
 import os
 import re
 import sys
+import shutil
 import tempfile
 import concurrent.futures
 from typing import Optional
@@ -24,7 +25,7 @@ from .preprocessing import (
 from .cache import (
     _cache_dir_for_pdf, _cached_page_path, _cached_autocrop_path,
     _load_cached_page, save_layout, load_layout, load_legends, _images_cache_dir,
-    load_georef_method,
+    load_georef_method, load_veloroute_article,
 )
 from .matching import auto_detect_placements, snap_piece_to_neighbors
 from .export import (
@@ -33,6 +34,7 @@ from .export import (
 )
 from .legend import make_legend_piece, clone_legend_piece
 from . import georef
+from . import veloroute
 from .worker import Worker
 from .priority import _set_low_priority
 from .widgets import (
@@ -59,6 +61,10 @@ class MainWindow(QMainWindow):
         self._georef_method = georef.DEFAULT_METHOD
         # Which files the last export wrote, so the next one offers the same.
         self._export_options = None
+        # The article the last veloroute import named, offered again next
+        # time — saved into `layout.json`, which is per input document, so
+        # reopening a plan already knows which article it is the map for.
+        self._veloroute_article = ""
         self._thread_pool = QThreadPool.globalInstance()
         self.undo_stack = QUndoStack(self)
         self.undo_stack.indexChanged.connect(self._auto_save_layout)
@@ -982,31 +988,54 @@ class MainWindow(QMainWindow):
 
         # What to write is asked before where to put it, so backing out of the
         # choice costs nothing and the file dialog is the last step.
-        dlg = ExportOptionsDialog(can_warp, self._export_options, self)
+        dlg = ExportOptionsDialog(can_warp, self._export_options, self,
+                                  can_veloroute=veloroute.available(),
+                                  article=self._veloroute_article)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         options = self._export_options = dlg.result_options
+        article = dlg.result_veloroute
+        overwrite = dlg.result_veloroute_overwrite
+        if article:
+            self._veloroute_article = article
+            self._auto_save_layout()
+            if not self._confirm_veloroute_build_is_free():
+                return
 
         src = self._input_path or self.pieces[0].source_path
         default_name = os.path.splitext(src)[0] + ".tif"
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export TIFF", default_name, "TIFF (*.tif *.tiff)"
-        )
-        if not path:
-            return
+        if any(options.values()):
+            path, _ = QFileDialog.getSaveFileName(
+                self, "Export TIFF", default_name, "TIFF (*.tif *.tiff)"
+            )
+            if not path:
+                return
+        else:
+            # Nothing is being kept — the import is the whole export — so there
+            # is nothing to ask about, and the names come off the input.
+            path = default_name
 
         base, ext = os.path.splitext(path)
         layered_path = f"{base}_layered{ext}"
         flat_path = f"{base}_flat{ext}"
         uncropped_path = f"{base}_uncropped_flat{ext}"
-        warped_path = f"{base}_warped{ext}"
+        # The import reads the georeferenced file, which it can do without that
+        # file being kept: unasked for, it is written somewhere temporary and
+        # deleted once the task has had it. A real plan's raster is hundreds of
+        # megabytes, so this is worth the directory.
+        scratch = (tempfile.mkdtemp(prefix="puzzle-joiner-export-")
+                   if article and not options["warp"] else None)
+        warp_base = (os.path.join(scratch, os.path.basename(base)) if scratch
+                     else base)
+        warped_path = f"{warp_base}_warped{ext}"
         # Beside the raster, because the import task resolves the
         # layer source against the project's own directory.
-        project_path = f"{base}_warped.qgs"
-        footprint_path = f"{base}_warped.geojson"
+        project_path = f"{warp_base}_warped.qgs"
+        footprint_path = f"{warp_base}_warped.geojson"
 
         def task(progress):
             written = []
+            imported = None     # (ok, output), or None when not asked for
             # Each export streams a canvas-sized band at a time and sizes that
             # band to the free memory, so they run one after another rather
             # than at once — two in flight would each believe they had the RAM
@@ -1023,28 +1052,59 @@ class MainWindow(QMainWindow):
                 progress.emit(50, "Exporting layered TIFF...")
                 export_layered_tiff(self.pieces, layered_path)
                 written.append(layered_path)
-            if options["warp"]:
+            if options["warp"] or article:
+                # Only the files that were asked for are reported as written;
+                # the scratch ones are gone by the time anyone reads the list.
+                keep = written.append if options["warp"] else lambda _path: None
                 progress.emit(70, "Exporting georeferenced TIFF...")
-                if export_geotiff(self.pieces, warped_path, gcps, method):
-                    written.append(warped_path)
-                    progress.emit(90, "Writing map footprint...")
-                    # Legends sit beside the map; only the export knows which
-                    # pieces they are, so it states the footprint rather than
-                    # leaving it to be read back off the pixels.
-                    if write_map_footprint(footprint_path, self.pieces, gcps, method):
-                        written.append(footprint_path)
-                    progress.emit(93, "Writing QGIS project...")
-                    if write_qgis_project(project_path, warped_path, footprint_path):
-                        written.append(project_path)
-            progress.emit(95, "Done.")
-            return tuple(written)
+                try:
+                    if export_geotiff(self.pieces, warped_path, gcps, method):
+                        keep(warped_path)
+                        progress.emit(90, "Writing map footprint...")
+                        # Legends sit beside the map; only the export knows
+                        # which pieces they are, so it states the footprint
+                        # rather than leaving it to be read off the pixels.
+                        if write_map_footprint(footprint_path, self.pieces,
+                                               gcps, method):
+                            keep(footprint_path)
+                        progress.emit(93, "Writing QGIS project...")
+                        if write_qgis_project(project_path, warped_path,
+                                              footprint_path):
+                            keep(project_path)
+                            if article:
+                                # On this thread, after the files are on disk:
+                                # the task reads the project and takes minutes.
+                                progress.emit(96, "Importing into veloroute...")
+                                # Its own output is the only sign of life over
+                                # a docker build and every zoom level, so each
+                                # line goes to the progress label as it lands.
+                                imported = veloroute.run_import(
+                                    project_path, article, overwrite=overwrite,
+                                    on_line=lambda line: progress.emit(
+                                        96, f"veloroute: {line[:160]}"))
+                finally:
+                    if scratch:
+                        shutil.rmtree(scratch, ignore_errors=True)
+            progress.emit(98, "Done.")
+            return tuple(written), imported
 
-        def on_done(paths):
+        def on_done(result):
+            paths, imported = result
+            parts = []
+            if paths:
+                parts.append("Exported: " + ", ".join(paths))
+            if imported is not None:
+                ok, output = imported
+                parts.append(f"Imported into veloroute as {article}." if ok
+                             else "veloroute import failed.")
+                if not ok:
+                    QMessageBox.warning(
+                        self, "veloroute import failed",
+                        output or "the task produced no output")
             # An export that writes nothing used to report an empty list, which
             # reads as success. Say so instead.
             self.status_bar.showMessage(
-                "Exported: " + ", ".join(paths) if paths
-                else "Nothing was exported.")
+                " ".join(parts) if parts else "Nothing was exported.")
 
         self._run_with_progress("Exporting", task, on_done=on_done)
 
@@ -1054,6 +1114,26 @@ class MainWindow(QMainWindow):
         self.view.fit_all()
 
     # --- Selection sync ---
+
+    def _confirm_veloroute_build_is_free(self) -> bool:
+        """Ask before running mix against a checkout something else is using.
+
+        Two mix processes share one `_build` and corrupt each other's
+        artifacts, which is worth asking about before an export rather than
+        discovering afterwards. Only a question: the check cannot see a dev
+        server started from elsewhere, so it must not be the last word.
+        """
+        if not veloroute.dev_server_running():
+            return True
+        answer = QMessageBox.warning(
+            self, "veloroute is busy",
+            "Something is already running in the veloroute checkout — a dev "
+            "server, most likely.\n\nTwo mix processes share one build "
+            "directory and corrupt each other. Stop it first, then export "
+            "again.",
+            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Ignore,
+            QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Ignore
 
     def _update_snap_enabled(self):
         piece = self.scene.get_selected_piece()
@@ -1121,13 +1201,15 @@ class MainWindow(QMainWindow):
     def _auto_save_layout(self):
         if self._layout_dir and self.pieces:
             save_layout(self._layout_dir, self.pieces, self.scene.snap_pairs,
-                        self._georef_method)
+                        self._georef_method, self._veloroute_article)
 
     def _restore_layout(self) -> bool:
         """Restore piece positions and snap pairs from cache. Returns True if applied."""
         self._restore_legends()
         self._georef_method = (load_georef_method(self._layout_dir)
                                or georef.DEFAULT_METHOD)
+        self._veloroute_article = (load_veloroute_article(self._layout_dir)
+                                   or self._veloroute_article)
         applied, raw_pairs = load_layout(self._layout_dir, self.pieces)
         if applied:
             for piece in self.pieces:

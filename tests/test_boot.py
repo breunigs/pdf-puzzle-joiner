@@ -393,6 +393,18 @@ class TestFirstPageSelection:
         window.close()
 
 
+def test_the_article_is_remembered_across_a_reload(tmp_path):
+    window, _page = _window_with_page(tmp_path)
+    window._veloroute_article = "2023-10-28-eppendorfer-marktplatz"
+    window._auto_save_layout()
+    window.close()
+
+    reloaded, _page2 = _window_with_page(tmp_path)
+    reloaded._restore_layout()
+    assert reloaded._veloroute_article == "2023-10-28-eppendorfer-marktplatz"
+    reloaded.close()
+
+
 class TestLegendRotationSnap:
     """A legend reads properly at a right angle, so it is magnetic about them."""
 
@@ -427,6 +439,94 @@ class TestLegendRotationSnap:
         """Matching needs the fine control."""
         page = PuzzlePiece()
         assert self._snap(page, 0.0, 87.0) == pytest.approx(87.0)
+
+
+class TestVelorouteOnlyExport:
+    """The import can be the whole export, with nothing kept behind."""
+
+    def _export(self, tmp_path, monkeypatch, keep_warp=False):
+        """Run on_export with the veloroute import asked for. Returns the log."""
+        import puzzle_joiner.main_window as mw
+
+        window, _page = _window_with_page(tmp_path)
+        log = {"geotiff": [], "imported": None, "asked_for_a_path": False}
+
+        class FakeOptions:
+            def __init__(self, *_args, **_kwargs):
+                self.result_options = {"flat": False, "uncropped": False,
+                                       "layered": False, "warp": keep_warp}
+                self.result_veloroute = "an-article"
+                self.result_veloroute_overwrite = False
+
+            def exec(self):
+                from PySide6.QtWidgets import QDialog
+                return QDialog.DialogCode.Accepted
+
+        def fake_geotiff(pieces, path, gcps, method):
+            log["geotiff"].append(path)
+            open(path, "w").close()
+            return True
+
+        def fake_save_name(*_args, **_kwargs):
+            log["asked_for_a_path"] = True
+            return (str(tmp_path / "chosen.tif"), "")
+
+        monkeypatch.setattr(mw, "ExportOptionsDialog", FakeOptions)
+        # Otherwise this asks, modally, on a machine where the dev server
+        # happens to be up — and the test has nobody to answer it.
+        monkeypatch.setattr(mw.veloroute, "dev_server_running", lambda: False)
+        monkeypatch.setattr(mw, "export_geotiff", fake_geotiff)
+        monkeypatch.setattr(mw, "write_map_footprint",
+                            lambda path, *a, **k: open(path, "w").close() or True)
+        monkeypatch.setattr(mw, "write_qgis_project",
+                            lambda path, *a, **k: open(path, "w").close() or True)
+        monkeypatch.setattr(mw.QFileDialog, "getSaveFileName", fake_save_name)
+
+        def fake_import(project, article, **kwargs):
+            log["imported"] = (project, article, os.path.exists(project))
+            return True, "output written"
+
+        monkeypatch.setattr(mw.veloroute, "run_import", fake_import)
+
+        window.on_export()
+        assert QThreadPool.globalInstance().waitForDone(10000)
+        QApplication.processEvents()
+        window.close()
+        return log
+
+    def test_no_path_is_asked_for_when_nothing_is_kept(self, tmp_path, monkeypatch):
+        log = self._export(tmp_path, monkeypatch)
+        assert not log["asked_for_a_path"]
+
+    def test_the_georeferenced_file_goes_somewhere_temporary(self, tmp_path,
+                                                             monkeypatch):
+        log = self._export(tmp_path, monkeypatch)
+        assert log["geotiff"], "the import needs that file written"
+        assert "puzzle-joiner-export-" in log["geotiff"][0]
+
+    def test_the_import_sees_the_project_before_it_is_cleaned_up(self, tmp_path,
+                                                                 monkeypatch):
+        log = self._export(tmp_path, monkeypatch)
+        project, article, existed = log["imported"]
+        assert article == "an-article"
+        assert project.endswith("_warped.qgs")
+        assert existed, "the task must have a project to read"
+
+    def test_the_temporary_files_are_deleted_afterwards(self, tmp_path, monkeypatch):
+        log = self._export(tmp_path, monkeypatch)
+        scratch = os.path.dirname(log["geotiff"][0])
+        assert not os.path.exists(scratch)
+
+    def test_nothing_lands_beside_the_input(self, tmp_path, monkeypatch):
+        self._export(tmp_path, monkeypatch)
+        assert not os.path.exists("/tmp/page_0001_warped.tif")
+
+    def test_keeping_the_file_puts_it_where_it_was_asked_for(self, tmp_path,
+                                                             monkeypatch):
+        log = self._export(tmp_path, monkeypatch, keep_warp=True)
+        assert log["asked_for_a_path"]
+        assert log["geotiff"][0] == str(tmp_path / "chosen_warped.tif")
+        assert os.path.exists(log["geotiff"][0]), "asked for, so kept"
 
 
 def _entry_script_path():

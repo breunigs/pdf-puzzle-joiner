@@ -18,7 +18,9 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from puzzle_joiner import georef
-from puzzle_joiner.cache import save_layout, load_layout, load_georef_method
+from puzzle_joiner.cache import (
+    save_layout, load_layout, load_georef_method, load_veloroute_article,
+)
 from puzzle_joiner.export import (
     canvas_gcps, export_canvas, _export_affines, _union_bbox,
 )
@@ -160,6 +162,21 @@ class TestPersistence(unittest.TestCase):
             load_layout(cache_dir, [restored])
             self.assertEqual(restored.gcps, piece.gcps)
             self.assertEqual(load_georef_method(cache_dir), "Linear")
+
+    def test_the_veloroute_article_round_trips(self):
+        """One document is one article's map, so the cache is the place for it."""
+        piece = make_piece()
+        with tempfile.TemporaryDirectory() as cache_dir:
+            save_layout(cache_dir, [piece], None, "Helmert", "an-article")
+            self.assertEqual(load_veloroute_article(cache_dir), "an-article")
+
+    def test_an_absent_article_stays_out_of_the_file(self):
+        piece = make_piece()
+        with tempfile.TemporaryDirectory() as cache_dir:
+            save_layout(cache_dir, [piece])
+            with open(os.path.join(cache_dir, "layout.json")) as f:
+                self.assertNotIn("veloroute_article", json.load(f))
+            self.assertIsNone(load_veloroute_article(cache_dir))
 
     def test_absent_points_stay_out_of_the_file(self):
         piece = make_piece()
@@ -672,6 +689,120 @@ class TestExportOptionsDialog(unittest.TestCase):
         dlg = self.dialog()
         dlg.reject()
         self.assertIsNone(dlg.result_options)
+
+
+class TestVelorouteOption(unittest.TestCase):
+    """Handing the georeferenced export straight to veloroute."""
+
+    def setUp(self):
+        from PySide6.QtWidgets import QApplication
+        self.app = QApplication.instance() or QApplication([])
+
+    def dialog(self, can_warp=True, can_veloroute=True, article=""):
+        from puzzle_joiner.widgets import ExportOptionsDialog
+        return ExportOptionsDialog(can_warp, None, None,
+                                   can_veloroute=can_veloroute, article=article)
+
+    def test_it_is_the_sole_default(self):
+        """Including the overwrite, and keeping no files behind."""
+        dlg = self.dialog(article="a")
+        self.assertTrue(dlg.veloroute_box.isChecked())
+        self.assertTrue(dlg.overwrite_box.isChecked())
+        dlg._apply()
+        self.assertEqual(dlg.result_options,
+                         {"flat": False, "uncropped": False, "layered": False,
+                          "warp": False})
+        self.assertEqual(dlg.result_veloroute, "a")
+        self.assertTrue(dlg.result_veloroute_overwrite)
+
+    def test_it_is_not_the_default_without_a_checkout(self):
+        dlg = self.dialog(can_veloroute=False)
+        self.assertFalse(dlg.veloroute_box.isChecked())
+        dlg._apply()
+        self.assertIsNone(dlg.result_veloroute)
+        self.assertTrue(dlg.result_options["warp"], "the file takes over")
+
+    def test_it_needs_control_points(self):
+        dlg = self.dialog(can_warp=False)
+        self.assertFalse(dlg.veloroute_box.isEnabled())
+
+    def test_it_needs_a_veloroute_checkout(self):
+        dlg = self.dialog(can_veloroute=False)
+        self.assertFalse(dlg.veloroute_box.isEnabled())
+
+    def test_it_does_not_tick_the_georeferenced_file(self):
+        """It reads that file, which is not the same as wanting to keep it."""
+        dlg = self.dialog(article="a")
+        dlg.warp_box.setChecked(False)
+        dlg.veloroute_box.setChecked(True)
+        self.assertFalse(dlg.warp_box.isChecked())
+        dlg._apply()
+        self.assertFalse(dlg.result_options["warp"])
+        self.assertEqual(dlg.result_veloroute, "a")
+
+    def test_the_import_alone_is_a_valid_export(self):
+        dlg = self.dialog(article="a")
+        for box in dlg.boxes.values():
+            box.setChecked(False)
+        dlg.warp_box.setChecked(False)
+        self.assertTrue(dlg.ok_button.isEnabled())
+        dlg.veloroute_box.setChecked(False)
+        self.assertFalse(dlg.ok_button.isEnabled())
+
+    def test_the_temporary_write_is_spelled_out(self):
+        dlg = self.dialog(article="a")
+        dlg.warp_box.setChecked(False)
+        dlg.veloroute_box.setChecked(True)
+        self.assertIn("temporary", dlg.note.text())
+
+    def test_keeping_the_file_says_nothing_about_temporary_paths(self):
+        dlg = self.dialog(article="a")
+        dlg.warp_box.setChecked(True)
+        self.assertTrue(dlg.veloroute_box.isChecked())
+        self.assertNotIn("temporary", dlg.note.text())
+
+    def test_ok_is_refused_without_an_article(self):
+        dlg = self.dialog()
+        dlg.veloroute_box.setChecked(True)
+        self.assertFalse(dlg.ok_button.isEnabled())
+        dlg.article_edit.setText("2023-10-28-eppendorfer-marktplatz")
+        self.assertTrue(dlg.ok_button.isEnabled())
+
+    def test_the_article_is_reported(self):
+        dlg = self.dialog()
+        dlg.veloroute_box.setChecked(True)
+        dlg.article_edit.setText("  some-article  ")
+        dlg.overwrite_box.setChecked(False)
+        dlg._apply()
+        self.assertEqual(dlg.result_veloroute, "some-article")
+        self.assertFalse(dlg.result_veloroute_overwrite)
+
+    def test_the_article_field_follows_the_checkbox(self):
+        dlg = self.dialog()
+        self.assertTrue(dlg.article_edit.isEnabled())
+        self.assertTrue(dlg.overwrite_box.isEnabled())
+        dlg.veloroute_box.setChecked(False)
+        self.assertFalse(dlg.article_edit.isEnabled())
+        self.assertFalse(dlg.overwrite_box.isEnabled())
+
+    def test_overwrite_is_reported_when_asked_for(self):
+        dlg = self.dialog(article="some-article")
+        dlg.veloroute_box.setChecked(True)
+        dlg.overwrite_box.setChecked(True)
+        dlg._apply()
+        self.assertTrue(dlg.result_veloroute_overwrite)
+
+    def test_the_previous_article_is_offered_again(self):
+        dlg = self.dialog(article="last-one")
+        self.assertEqual(dlg.article_edit.text(), "last-one")
+
+    def test_the_file_options_are_unaffected(self):
+        """The hand-off is not a file, so it stays out of `result_options`."""
+        dlg = self.dialog(article="a")
+        dlg.veloroute_box.setChecked(True)
+        dlg._apply()
+        self.assertEqual(set(dlg.result_options),
+                         {"flat", "uncropped", "layered", "warp"})
 
 
 class TestDialogDefaults(unittest.TestCase):

@@ -28,6 +28,7 @@ from PySide6.QtGui import (
 )
 
 from . import georef
+from . import veloroute
 from .model import PuzzlePiece
 from .legend import anchor_pair
 from .priority import LOW_PRIO
@@ -2867,16 +2868,20 @@ class ExportOptionsDialog(QDialog):
          "Each piece as its own layer."),
     )
 
-    def __init__(self, can_warp: bool, selected: dict = None, parent=None):
+    def __init__(self, can_warp: bool, selected: dict = None, parent=None,
+                 can_veloroute: bool = False, article: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Export")
         self._can_warp = can_warp
         selected = selected or {}
-        # The georeferenced file is the point of an export once the pages are
-        # tied to the world, so on its own it is the default. Without control
-        # points it cannot be written at all, and the flat file takes over —
-        # otherwise the dialog would open with nothing to agree to.
-        defaults = {"warp"} if can_warp else {"flat"}
+        # The veloroute import is the point of an export when it is available,
+        # so on its own it is the default — and on its own it keeps no files,
+        # which is why "warp" is not in the defaults beside it. Failing that,
+        # the georeferenced file; failing control points, the flat file, so the
+        # dialog never opens with nothing to agree to.
+        self._veloroute_default = can_warp and can_veloroute
+        defaults = ({"veloroute"} if self._veloroute_default
+                    else {"warp"} if can_warp else {"flat"})
         self.result_options = None
 
         layout = QVBoxLayout(self)
@@ -2901,6 +2906,8 @@ class ExportOptionsDialog(QDialog):
         self.warp_box.setChecked(can_warp and selected.get("warp", "warp" in defaults))
         layout.addWidget(self.warp_box)
 
+        self._add_veloroute_row(layout, can_warp, can_veloroute, article)
+
         self.note = QLabel()
         self.note.setWordWrap(True)
         layout.addWidget(self.note)
@@ -2912,30 +2919,110 @@ class ExportOptionsDialog(QDialog):
         self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         layout.addWidget(buttons)
 
-        if not any(box.isChecked() for box in self._all_boxes()):
+        if not (any(box.isChecked() for box in self._all_boxes())
+                or self.veloroute_box.isChecked()):
             # A selection remembered from a georeferenced document leaves every
             # ordinary box explicitly off, so reopening it on one without
             # control points would tick nothing and grey out OK. Fall back.
             for key in defaults:
-                if key != "warp":
+                if key in self.boxes:
                     self.boxes[key].setChecked(True)
 
         for box in self._all_boxes():
             box.toggled.connect(self._sync_ok)
+        self.veloroute_box.toggled.connect(self._veloroute_toggled)
+        # A bound method, not a lambda: a lambda is kept alive by the
+        # connection and so keeps the dialog alive with it, which leaves the
+        # widgets to be freed after Qt has gone.
+        self.article_edit.textChanged.connect(self._article_changed)
         if not can_warp:
             self.note.setText("Georeference a page to enable the geo-referenced file.")
+        self._sync_ok()
+
+    def _add_veloroute_row(self, layout, can_warp, can_veloroute, article):
+        """The veloroute hand-off: not a file, so it sits apart from them.
+
+        It reads the QGIS project the georeferenced export writes, but it does
+        not tick that file: wanting the import is not wanting to keep the
+        raster, which for a real plan is hundreds of megabytes. Left unticked,
+        the export writes it somewhere temporary and deletes it afterwards, and
+        the import on its own is then a complete export.
+        """
+        self.result_veloroute = None
+        self.result_veloroute_overwrite = False
+        layout.addWidget(QLabel("Then hand it to veloroute?"))
+        self.veloroute_box = QCheckBox("Import into veloroute   (mix velo.map.image.from_qgis)")
+        self.veloroute_box.setToolTip(
+            "Convert the georeferenced TIFF into PMTiles and record the map "
+            "footprint in map.osm."
+            if can_warp and can_veloroute else
+            "No control points yet — georeference a page first (Ctrl+G)."
+            if not can_warp else
+            f"No veloroute checkout at {veloroute.REPO_DIR}.")
+        self.veloroute_box.setEnabled(can_warp and can_veloroute)
+        self.veloroute_box.setChecked(self._veloroute_default)
+        layout.addWidget(self.veloroute_box)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Article:"))
+        self.article_edit = QLineEdit(article)
+        self.article_edit.setPlaceholderText(
+            "article name or data/articles/.../name.ex")
+        self.article_edit.setEnabled(self._veloroute_default)
+        row.addWidget(self.article_edit, 1)
+        layout.addLayout(row)
+
+        # The task asks this itself, and nobody can see the prompt from the
+        # export worker, so it is answered here instead. On by default,
+        # alongside the import: re-exporting a plan is how an overlay gets
+        # corrected, and declining would only stop the run it was asked for.
+        self.overwrite_box = QCheckBox("Replace the article's existing PMTiles")
+        self.overwrite_box.setToolTip(
+            "Without this, an article that already has an overlay is left "
+            "alone and the import reports that it stopped.")
+        self.overwrite_box.setChecked(self._veloroute_default)
+        self.overwrite_box.setEnabled(self._veloroute_default)
+        layout.addWidget(self.overwrite_box)
+
+    def _article_changed(self, _text: str):
+        self._sync_ok()
+
+    def _veloroute_toggled(self, checked: bool):
+        self.article_edit.setEnabled(checked)
+        self.overwrite_box.setEnabled(checked)
         self._sync_ok()
 
     def _all_boxes(self):
         return list(self.boxes.values()) + [self.warp_box]
 
     def _sync_ok(self):
-        """Any one file is a valid export, the georeferenced one included."""
-        self.ok_button.setEnabled(
-            any(box.isChecked() for box in self._all_boxes()))
+        """Any one file is a valid export, and so is the import on its own."""
+        files = any(box.isChecked() for box in self._all_boxes())
+        veloroute = self.veloroute_box.isChecked()
+        enabled = files or veloroute
+        if veloroute and not self.article_edit.text().strip():
+            # There is nothing sensible to default an article to, and the task
+            # would simply fail without one.
+            enabled = False
+            self.note.setText("Name the article to import into.")
+        elif veloroute and not self.warp_box.isChecked():
+            # The import needs the georeferenced file, but needing it is not
+            # the same as wanting to keep it.
+            self.note.setText(
+                "The georeferenced file will be written to a temporary path "
+                "and deleted once the import has read it.")
+        elif not self._can_warp:
+            self.note.setText(
+                "Georeference a page to enable the geo-referenced file.")
+        else:
+            self.note.setText("")
+        self.ok_button.setEnabled(enabled)
 
     def _apply(self):
         self.result_options = {key: box.isChecked()
                                for key, box in self.boxes.items()}
         self.result_options["warp"] = self.warp_box.isChecked()
+        self.result_veloroute = (self.article_edit.text().strip()
+                                 if self.veloroute_box.isChecked() else None)
+        self.result_veloroute_overwrite = self.overwrite_box.isChecked()
         self.accept()
