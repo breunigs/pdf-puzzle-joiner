@@ -3,11 +3,15 @@ import glob
 import json
 import subprocess
 import re
+import resource
+import time
+import concurrent.futures
 
 import cv2
 import numpy as np
 
 from .priority import LOW_PRIO
+from .memory import available_memory, descendants_rss
 
 
 def parse_page_range(text: str) -> list:
@@ -69,6 +73,58 @@ def _convert_and_process_page(args):
             with open(autocrop_path, "w") as f:
                 json.dump(crop_rect, f)
     return (cache_path or png_path, bgra, crop_rect, idx)
+
+
+def _render_page_measured(args):
+    """`_convert_and_process_page`, plus this worker's peak memory in bytes."""
+    res = _convert_and_process_page(args)
+    peak = (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            + resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss) * 1024
+    return res, peak
+
+
+RENDER_START_GAP = 5.0
+
+
+def render_pages(executor, convert_args, workers, on_result,
+                 gap=RENDER_START_GAP, available=available_memory,
+                 in_use=descendants_rss, clock=time.monotonic, poll=0.5):
+    """Run `_convert_and_process_page` over `convert_args`, starting a page
+    once the previous one has finished or run for `gap` seconds, and only
+    while memory allows another.
+
+    A page is started once the free memory exceeds the largest per-page
+    footprint seen so far: sampled from the running renders, and from the
+    peak each finished page reports. With nothing running, the next page
+    always starts. `on_result` receives each page's result as it finishes.
+    """
+    pending = list(convert_args)
+    running = set()
+    per_page = 0
+    last = None
+    last_start = None
+    while pending or running:
+        if pending and len(running) < workers:
+            now = clock()
+            if not running:
+                ready = True
+            elif last in running and now - last_start < gap:
+                ready = False
+            else:
+                per_page = max(per_page, in_use() // len(running))
+                ready = available() > per_page
+            if ready:
+                last = executor.submit(_render_page_measured, pending.pop(0))
+                running.add(last)
+                last_start = now
+                continue
+        done, _ = concurrent.futures.wait(
+            running, timeout=poll, return_when=concurrent.futures.FIRST_COMPLETED)
+        for future in done:
+            running.discard(future)
+            res, peak = future.result()
+            per_page = max(per_page, peak)
+            on_result(res)
 
 
 def pdf_page_info(pdf_path: str) -> tuple:

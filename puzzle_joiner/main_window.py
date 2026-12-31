@@ -19,8 +19,7 @@ from PySide6.QtGui import QAction, QUndoStack, QKeySequence
 
 from .model import PuzzlePiece
 from .preprocessing import (
-    parse_page_range, split_pdf_pages, pdf_page_info,
-    _convert_and_process_page,
+    parse_page_range, split_pdf_pages, pdf_page_info, render_pages,
 )
 from .cache import (
     _cache_dir_for_pdf, _cached_page_path, _cached_autocrop_path,
@@ -338,15 +337,17 @@ class MainWindow(QMainWindow):
                     convert_args.append((pdf_page_path, pdf_page_num, idx, cp, ac_path))
 
                 completed = 0
+
+                def on_result(res):
+                    nonlocal completed
+                    completed += 1
+                    pct = 50 + int(45 * completed / n_uncached)
+                    progress.emit(pct, f"Processing page {completed}/{n_uncached}...")
+                    if res is not None:
+                        results.append(res)
+
                 with concurrent.futures.ProcessPoolExecutor(max_workers=workers, initializer=_set_low_priority) as executor:
-                    futures = {executor.submit(_convert_and_process_page, a): a[2] for a in convert_args}
-                    for future in concurrent.futures.as_completed(futures):
-                        completed += 1
-                        pct = 50 + int(45 * completed / n_uncached)
-                        progress.emit(pct, f"Processing page {completed}/{n_uncached}...")
-                        res = future.result()
-                        if res is not None:
-                            results.append(res)
+                    render_pages(executor, convert_args, workers, on_result)
 
             # Sort by page index (idx is last element)
             results.sort(key=lambda r: r[-1])

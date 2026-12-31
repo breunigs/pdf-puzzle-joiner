@@ -20,6 +20,7 @@ puzzle_joiner/
   __init__.py              # Empty
   __main__.py              # main() entry point (also supports python -m puzzle_joiner)
   priority.py              # LOW_PRIO prefix, _set_low_priority() for nice/ionice/chrt, OOM preference
+  memory.py                # available memory, RSS of descendant processes
   model.py                 # PuzzlePiece data model
   preprocessing.py         # PDF split, border crop, legend removal, auto-crop computation
   cache.py                 # Page cache (~/.cache/puzzle-joiner/{md5}/)
@@ -29,7 +30,7 @@ puzzle_joiner/
   veloroute.py             # runs veloroute's `mix velo.map.image.from_qgis` on an export
   export.py                # Layered + flattened TIFF export
   undo.py                  # QUndoCommand subclasses (TransformCommand, SnapCommand, CropCommand, LockCommand, GeorefCommand, LegendGroupCommand)
-  worker.py                # WorkerSignals, Worker (QRunnable pattern), hold_until_done
+  worker.py                # WorkerSignals, Worker (QRunnable pattern)
   widgets.py               # All Qt widgets (handles, piece items, scene, view, thumbnails, dialogs)
   main_window.py           # MainWindow (toolbar, import flow, action handlers)
 tests/
@@ -44,7 +45,6 @@ tests/
   test_export.py           # export: rotation, band streaming, lasso + uncropped canvas
   test_georef.py           # georeferencing: canvas GCP mapping, fit, persistence, dialog
   test_veloroute.py        # veloroute import: arguments, overwrite answer, failure reporting
-  test_worker.py           # unreferenced workers deliver their signals without crashing
   test_boot.py             # smoke test: MainWindow constructs, legend add/undo/restore, groups
 ```
 
@@ -65,6 +65,8 @@ A hole only ever subtracts, so `get_outline_points()` keeps reporting the outer 
 
 ### `preprocessing.py`
 Pipeline: `pdfseparate` → ImageMagick convert at 300 DPI → border line detection via Hough transform (`autocrop_border_lines`) → legend/margin removal (`remove_legend`) → auto-crop computation (`compute_auto_crop_rect`). Also contains `_convert_and_process_page` worker for ProcessPoolExecutor. Imports `LOW_PRIO` from `priority`.
+
+**Render scheduling.** `render_pages` starts uncached page renders one at a time, each once the previous one has finished or run for `RENDER_START_GAP` (5 s), and only while `MemAvailable` exceeds the largest per-page footprint seen so far. A footprint comes from the summed RSS of the running renders (divided by their count) and from the peak each finished page reports through `_render_page_measured`. With nothing running, the next page always starts.
 
 ### `cache.py`
 Persistent cache at `~/.cache/puzzle-joiner/{md5}/`. Stores uncropped page PNGs (`page_XXXX.png`) and auto-crop rects (`page_XXXX_autocrop.json`). `_load_cached_page` reads or recomputes crop rect on load. Imports `compute_auto_crop_rect` from `preprocessing`.
@@ -133,9 +135,6 @@ The task also prints its own failures and still exits 0, so the exit status alon
 - `_geotiff_tags` writes the pixel scale, tie point and CRS straight into the TIFF. Bolting them on afterwards with `gdal_translate` would re-encode every tile to record six numbers.
 - `_compute_optimal_rotation` sees map pieces only: a legend is not part of the shape being minimised, and it does not keep the angle it is measured at. `_export_affines` then rides each legend along the global rotation as far as its anchor, re-emits it upright, and runs `separate_legends` to nudge any overlaps apart (all three in `legend.py`); everything downstream is affine-generic and needs no legend case. `export_order` puts legends last so they composite on top.
 
-### `worker.py`
-`Worker` runs a function on `QThreadPool`. **A runnable must outlive the signals it emits.** The pool deletes a runnable once `run` returns, and with it the signals object it owns, while those signals are still queued for the GUI thread; delivering one then segfaults in shiboken, with no Python traceback. `hold_until_done` keeps the runnable in a module-level set until its `done` signal, emitted last, reaches the GUI thread. `Worker` and `ThumbnailWorker` both do this, so a caller may drop its reference right after `start()`, as `OsmView` does on every pan and zoom.
-
 ### `widgets.py`
 - `HandleItem`, `TransformHandles`: GIMP-style resize/rotate handles. `_snapped_rotation_delta` makes a legend magnetic about 0/90/180/270 within 8 degrees, shared by the rotate handle and the canvas-drag rotate since both compute the same delta. Legends only: the export squares one up regardless, so its canvas angle exists to line it up against a map that sits askew, and a page keeps the fine control matching needs.
 - `PuzzlePieceItem`: syncs between model and scene, red border when selected.
@@ -164,7 +163,7 @@ Toolbar workflow: Open PDF/Images → Auto-Detect → Snap → Cut → Add Legen
 **Legend groups.** `legend_group` makes several legends move and duplicate as one, which is how a legend box and the scale bar beside it stay a pair. It is a group id rather than a flag because `is_locked` could only ever express one group, and duplicating a group has to put the copies in a group of their own — sharing the originals' would mean dragging the copy moved the originals too. `scene.get_drag_group` keeps pages and legends in separate groups, so a locked page cannot drag a legend along. `duplicate_legend` offsets every member by the same amount, taken from the legend that was clicked, so the copies keep the arrangement the originals have. Locking a legend is refused outright: it never did anything, and the message points at grouping instead. `separate_legends` knows nothing of groups — it only nudges shapes that actually overlap, and the members of a group do not. `_restore_legends` re-cuts saved legends before `load_layout` positions them, skipping any whose page is not loaded.
 
 ### `priority.py`
-Builds `LOW_PRIO` prefix (`chrt --idle 0 nice -n19 ionice --class idle`) for subprocesses. `_set_low_priority()` for ProcessPoolExecutor worker initializer.
+Builds `LOW_PRIO` prefix (`chrt --idle 0 nice -n19 ionice --class idle`) for subprocesses. `_set_low_priority()` for ProcessPoolExecutor worker initializer. `main()` calls `_prefer_oom_kill()` first, which sets `oom_score_adj` to 1000. Every child inherits it, the forkserver and its pool workers included, so under memory pressure the kernel kills the app's processes and leaves the rest of the desktop alone.
 
 **Pool workers start cold.** Python 3.14 defaults to the `forkserver` start method on Linux, so a pool worker is a fresh interpreter rather than a copy of the parent: it re-imports the module and inherits no runtime state. Both pool entry points (`_load_cached_page`, `_convert_and_process_page`) and the initializer must therefore stay module-level and picklable, and must take everything they need through their args tuple — a module global set after import, or a closure, will not reach them. `LOW_PRIO` is safe because it is computed at import time, so the worker rebuilds it. This also means the pool no longer forks a live Qt process, which `fork` did.
 

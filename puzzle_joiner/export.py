@@ -8,6 +8,7 @@ import numpy as np
 import tifffile
 
 from . import georef
+from .memory import available_memory as _available_memory
 from .model import PuzzlePiece
 from .legend import anchor_local, map_regions, separate_legends, upright_affine
 
@@ -378,27 +379,6 @@ def export_layered_tiff(pieces: list, output_path: str):
                 maxworkers=_ENCODE_WORKERS,
                 extratags=[(285, tifffile.DATATYPE.ASCII, 0, _layer_name(piece), False)],
             )
-
-
-def _available_memory() -> int:
-    """Bytes of RAM usable without swapping, counting reclaimable page cache.
-
-    Prefers /proc/meminfo MemAvailable; SC_AVPHYS_PAGES is only MemFree and
-    badly underreports on a machine with a warm page cache.
-    """
-    try:
-        with open("/proc/meminfo") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    try:
-        import psutil
-        return psutil.virtual_memory().available
-    except ImportError:
-        pass
-    return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_AVPHYS_PAGES")
 
 
 def _check_memory(canvas_w: int, band_h: int):
