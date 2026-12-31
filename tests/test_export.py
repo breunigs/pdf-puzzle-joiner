@@ -6,6 +6,7 @@ import pytest
 import tifffile
 
 import os
+import threading
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from puzzle_joiner.model import PuzzlePiece
@@ -220,6 +221,31 @@ class TestStreamedOutput:
         export_flattened_tiff([], str(out))
         export_layered_tiff([], str(out))
         assert not out.exists()
+
+
+class TestCancel:
+    def _pieces(self):
+        return TestStreamedOutput()._pieces()
+
+    @pytest.mark.parametrize("write", [
+        export_flattened_tiff,
+        export_layered_tiff,
+        lambda pieces, path, cancel: export_flattened_tiff(
+            pieces, path, uncropped=True, cancel=cancel),
+    ])
+    def test_a_set_cancel_stops_and_removes_the_file(self, tmp_path, write):
+        cancel = threading.Event()
+        cancel.set()
+        out = tmp_path / "cancelled.tif"
+        with pytest.raises(exp.ExportCancelled):
+            write(self._pieces(), str(out), cancel=cancel)
+        assert not out.exists()
+
+    def test_an_unset_cancel_writes_the_file(self, tmp_path):
+        out = tmp_path / "flat.tif"
+        export_flattened_tiff(self._pieces(), str(out),
+                              cancel=threading.Event())
+        assert out.exists()
 
 
 class TestLassoExport:

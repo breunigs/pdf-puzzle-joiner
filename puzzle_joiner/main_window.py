@@ -4,6 +4,7 @@ import re
 import sys
 import shutil
 import tempfile
+import threading
 import concurrent.futures
 from typing import Optional
 
@@ -12,7 +13,7 @@ import numpy as np
 
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QToolBar, QStatusBar,
-    QFileDialog, QDialog, QMessageBox, QProgressBar, QLabel,
+    QFileDialog, QDialog, QMessageBox, QProgressBar, QLabel, QPushButton,
 )
 from PySide6.QtCore import Qt, QTimer, QThreadPool
 from PySide6.QtGui import QAction, QUndoStack, QKeySequence
@@ -29,7 +30,7 @@ from .cache import (
 from .matching import auto_detect_placements, snap_piece_to_neighbors
 from .export import (
     export_layered_tiff, export_flattened_tiff, canvas_gcps, export_geotiff,
-    georef_transform, write_map_footprint, write_qgis_project,
+    georef_transform, write_map_footprint, write_qgis_project, ExportCancelled,
 )
 from .legend import make_legend_piece, clone_legend_piece
 from . import georef
@@ -200,29 +201,47 @@ class MainWindow(QMainWindow):
         self._progress_bar.setMaximumWidth(200)
         self._progress_label.hide()
         self._progress_bar.hide()
+        self._cancel_button = QPushButton("Cancel")
+        self._cancel_button.hide()
+        self._cancel_button.clicked.connect(self._on_cancel_clicked)
+        self._cancel_event = None
         self.status_bar.addPermanentWidget(self._progress_label)
         self.status_bar.addPermanentWidget(self._progress_bar)
+        self.status_bar.addPermanentWidget(self._cancel_button)
         self.status_bar.showMessage("Ready. Open a PDF or images to begin.")
 
-    def _run_with_progress(self, title: str, fn, *args, on_done=None, **kwargs):
-        """Run fn(*args, **kwargs, progress=Signal) in background with inline progress bar."""
+    def _run_with_progress(self, title: str, fn, *args, on_done=None,
+                           cancel=None, **kwargs):
+        """Run fn(*args, **kwargs, progress=Signal) in background with inline progress bar.
+
+        With a `cancel` event, a Cancel button shows beside the bar and sets
+        the event. `fn` must check the event and stop by itself.
+        """
         self._set_actions_enabled(False)
         self._progress_label.setText(title)
         self._progress_label.show()
         self._progress_bar.setValue(0)
         self._progress_bar.show()
+        self._cancel_event = cancel
+        self._cancel_button.setEnabled(True)
+        self._cancel_button.setVisible(cancel is not None)
         self.status_bar.showMessage("")
 
         worker = Worker(fn, *args, **kwargs)
 
         def on_progress(pct, msg):
             self._progress_bar.setValue(pct)
-            self._progress_label.setText(msg)
+            # After a cancel, the label keeps "Cancelling..." until the
+            # work has stopped.
+            if cancel is None or not cancel.is_set():
+                self._progress_label.setText(msg)
 
         def _finish():
             self._current_worker = None
+            self._cancel_event = None
             self._progress_bar.hide()
             self._progress_label.hide()
+            self._cancel_button.hide()
             self._set_actions_enabled(True)
 
         def on_finished(result):
@@ -240,6 +259,13 @@ class MainWindow(QMainWindow):
 
         self._current_worker = worker
         self._thread_pool.start(worker)
+
+    def _on_cancel_clicked(self):
+        if self._cancel_event is None:
+            return
+        self._cancel_event.set()
+        self._cancel_button.setEnabled(False)
+        self._progress_label.setText("Cancelling...")
 
     def _set_actions_enabled(self, enabled: bool):
         """Enable/disable toolbar actions and canvas editing during background work."""
@@ -1034,6 +1060,11 @@ class MainWindow(QMainWindow):
         project_path = f"{warp_base}_warped.qgs"
         footprint_path = f"{warp_base}_warped.geojson"
 
+        # Set by the Cancel button. Each TIFF write checks it per tile, and the
+        # veloroute import stops its task on it. The file being written is
+        # removed; files already finished are kept and reported.
+        cancel = threading.Event()
+
         def task(progress):
             written = []
             imported = None     # (ok, output), or None when not asked for
@@ -1041,25 +1072,28 @@ class MainWindow(QMainWindow):
             # band to the free memory, so they run one after another rather
             # than at once — two in flight would each believe they had the RAM
             # the other was using.
-            if options["flat"]:
-                progress.emit(5, "Exporting flattened TIFF...")
-                export_flattened_tiff(self.pieces, flat_path)
-                written.append(flat_path)
-            if options["uncropped"]:
-                progress.emit(30, "Exporting uncropped flattened TIFF...")
-                export_flattened_tiff(self.pieces, uncropped_path, uncropped=True)
-                written.append(uncropped_path)
-            if options["layered"]:
-                progress.emit(50, "Exporting layered TIFF...")
-                export_layered_tiff(self.pieces, layered_path)
-                written.append(layered_path)
-            if options["warp"] or article:
-                # Only the files that were asked for are reported as written;
-                # the scratch ones are gone by the time anyone reads the list.
-                keep = written.append if options["warp"] else lambda _path: None
-                progress.emit(70, "Exporting georeferenced TIFF...")
-                try:
-                    if export_geotiff(self.pieces, warped_path, gcps, method):
+            try:
+                if options["flat"]:
+                    progress.emit(5, "Exporting flattened TIFF...")
+                    export_flattened_tiff(self.pieces, flat_path, cancel=cancel)
+                    written.append(flat_path)
+                if options["uncropped"]:
+                    progress.emit(30, "Exporting uncropped flattened TIFF...")
+                    export_flattened_tiff(self.pieces, uncropped_path,
+                                          uncropped=True, cancel=cancel)
+                    written.append(uncropped_path)
+                if options["layered"]:
+                    progress.emit(50, "Exporting layered TIFF...")
+                    export_layered_tiff(self.pieces, layered_path, cancel=cancel)
+                    written.append(layered_path)
+                if options["warp"] or article:
+                    # Only the files that were asked for are reported as
+                    # written; the scratch ones are gone by the time anyone
+                    # reads the list.
+                    keep = written.append if options["warp"] else lambda _path: None
+                    progress.emit(70, "Exporting georeferenced TIFF...")
+                    if export_geotiff(self.pieces, warped_path, gcps, method,
+                                      cancel=cancel):
                         keep(warped_path)
                         progress.emit(90, "Writing map footprint...")
                         # Legends sit beside the map; only the export knows
@@ -1073,6 +1107,8 @@ class MainWindow(QMainWindow):
                                               footprint_path):
                             keep(project_path)
                             if article:
+                                if cancel.is_set():
+                                    raise ExportCancelled()
                                 # On this thread, after the files are on disk:
                                 # the task reads the project and takes minutes.
                                 progress.emit(96, "Importing into veloroute...")
@@ -1082,16 +1118,21 @@ class MainWindow(QMainWindow):
                                 imported = veloroute.run_import(
                                     project_path, article, overwrite=overwrite,
                                     on_line=lambda line: progress.emit(
-                                        96, f"veloroute: {line[:160]}"))
-                finally:
-                    if scratch:
-                        shutil.rmtree(scratch, ignore_errors=True)
+                                        96, f"veloroute: {line[:160]}"),
+                                    cancel=cancel)
+                                if cancel.is_set():
+                                    raise ExportCancelled()
+            except ExportCancelled:
+                return tuple(written), None, True
+            finally:
+                if scratch:
+                    shutil.rmtree(scratch, ignore_errors=True)
             progress.emit(98, "Done.")
-            return tuple(written), imported
+            return tuple(written), imported, False
 
         def on_done(result):
-            paths, imported = result
-            parts = []
+            paths, imported, cancelled = result
+            parts = ["Export cancelled."] if cancelled else []
             if paths:
                 parts.append("Exported: " + ", ".join(paths))
             if imported is not None:
@@ -1107,7 +1148,8 @@ class MainWindow(QMainWindow):
             self.status_bar.showMessage(
                 " ".join(parts) if parts else "Nothing was exported.")
 
-        self._run_with_progress("Exporting", task, on_done=on_done)
+        self._run_with_progress("Exporting", task, on_done=on_done,
+                                cancel=cancel)
 
     # --- Fit View ---
 

@@ -444,7 +444,8 @@ class TestLegendRotationSnap:
 class TestVelorouteOnlyExport:
     """The import can be the whole export, with nothing kept behind."""
 
-    def _export(self, tmp_path, monkeypatch, keep_warp=False):
+    def _export(self, tmp_path, monkeypatch, keep_warp=False,
+                cancel_during_geotiff=False):
         """Run on_export with the veloroute import asked for. Returns the log."""
         import puzzle_joiner.main_window as mw
 
@@ -462,8 +463,12 @@ class TestVelorouteOnlyExport:
                 from PySide6.QtWidgets import QDialog
                 return QDialog.DialogCode.Accepted
 
-        def fake_geotiff(pieces, path, gcps, method):
+        def fake_geotiff(pieces, path, gcps, method, cancel=None):
             log["geotiff"].append(path)
+            if cancel_during_geotiff:
+                # What the Cancel button does, then what the writer does.
+                cancel.set()
+                raise mw.ExportCancelled()
             open(path, "w").close()
             return True
 
@@ -489,8 +494,11 @@ class TestVelorouteOnlyExport:
         monkeypatch.setattr(mw.veloroute, "run_import", fake_import)
 
         window.on_export()
+        log["cancel_button_shown"] = window._cancel_button.isVisibleTo(window)
         assert QThreadPool.globalInstance().waitForDone(10000)
         QApplication.processEvents()
+        log["status"] = window.status_bar.currentMessage()
+        log["cancel_button_hidden_after"] = not window._cancel_button.isVisibleTo(window)
         window.close()
         return log
 
@@ -520,6 +528,18 @@ class TestVelorouteOnlyExport:
     def test_nothing_lands_beside_the_input(self, tmp_path, monkeypatch):
         self._export(tmp_path, monkeypatch)
         assert not os.path.exists("/tmp/page_0001_warped.tif")
+
+    def test_a_cancel_button_shows_while_exporting(self, tmp_path, monkeypatch):
+        log = self._export(tmp_path, monkeypatch)
+        assert log["cancel_button_shown"]
+        assert log["cancel_button_hidden_after"]
+
+    def test_a_cancelled_export_skips_the_import_and_cleans_up(self, tmp_path,
+                                                             monkeypatch):
+        log = self._export(tmp_path, monkeypatch, cancel_during_geotiff=True)
+        assert log["imported"] is None
+        assert not os.path.exists(os.path.dirname(log["geotiff"][0]))
+        assert "cancelled" in log["status"]
 
     def test_keeping_the_file_puts_it_where_it_was_asked_for(self, tmp_path,
                                                              monkeypatch):

@@ -43,6 +43,7 @@ class _Popen:
         self.released = threading.Event()
         self.seen = None
         self.killed = False
+        self.terminated = False
         self.returncode = None
 
     def __call__(self, args, **kwargs):
@@ -63,11 +64,15 @@ class _Popen:
     def close(self):
         pass
 
-    def wait(self):
+    def wait(self, timeout=None):
         self.returncode = self._returncode
 
     def kill(self):
         self.killed = True
+        self.released.set()
+
+    def terminate(self):
+        self.terminated = True
         self.released.set()
 
 
@@ -193,3 +198,26 @@ class TestDevServerRunning:
             raise OSError()
         monkeypatch.setattr("os.listdir", explode)
         assert not veloroute.dev_server_running(str(tmp_path))
+
+
+class TestCancel:
+    def _run(self, monkeypatch, repo, popen, **kwargs):
+        return TestRunImport._run(self, monkeypatch, repo, popen, **kwargs)
+
+    def test_a_cancel_stops_the_task_and_is_reported(self, monkeypatch, repo):
+        popen = _Popen(block=True)
+        cancel = threading.Event()
+        threading.Timer(0.1, cancel.set).start()
+        ok, output = self._run(monkeypatch, repo, popen, cancel=cancel)
+        assert not ok
+        # SIGTERM, not SIGKILL: the task traps it and stops its container.
+        assert popen.terminated
+        assert not popen.killed
+        assert "cancelled" in output
+
+    def test_an_unset_cancel_changes_nothing(self, monkeypatch, repo):
+        popen = _Popen(lines=["output written to x.pmtiles"])
+        ok, _output = self._run(monkeypatch, repo, popen,
+                                cancel=threading.Event())
+        assert ok
+        assert not popen.terminated

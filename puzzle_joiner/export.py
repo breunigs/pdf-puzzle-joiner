@@ -32,6 +32,37 @@ _WARP_SRC_LIMIT = 24000
 _FOOTPRINT_WIDTH = 4000
 
 
+class ExportCancelled(Exception):
+    """The export was stopped through its `cancel` event."""
+
+
+def _checked(tiles, cancel):
+    """Pass `tiles` through, raising `ExportCancelled` once `cancel` is set.
+
+    The check is per tile, so a cancel takes effect within one tile of work.
+    The exception goes through `TiffWriter.write` unchanged, and the writer
+    closes the file on the way out. The caller removes the partial file.
+    """
+    if cancel is None:
+        yield from tiles
+        return
+    for tile in tiles:
+        if cancel.is_set():
+            raise ExportCancelled()
+        yield tile
+
+
+@contextlib.contextmanager
+def _remove_on_cancel(path):
+    """Delete `path` if the block raises `ExportCancelled`."""
+    try:
+        yield
+    except ExportCancelled:
+        with contextlib.suppress(OSError):
+            os.remove(path)
+        raise
+
+
 def _layer_name(piece: PuzzlePiece) -> str:
     """Derive a human-readable layer name (7-bit ASCII for TIFF compat)."""
     name = piece.display_name or os.path.basename(piece.source_path)
@@ -360,7 +391,7 @@ def _layer_tiles(piece, M, origin_x, origin_y, canvas_w, canvas_h):
         del band
 
 
-def export_layered_tiff(pieces: list, output_path: str):
+def export_layered_tiff(pieces: list, output_path: str, cancel=None):
     if not pieces:
         return
     pieces = export_order(pieces)
@@ -368,10 +399,12 @@ def export_layered_tiff(pieces: list, output_path: str):
     origin_x, origin_y, canvas_w, canvas_h = export_canvas(pieces, affines)
     _check_memory(canvas_w, TILE)
 
-    with tifffile.TiffWriter(output_path, bigtiff=True) as tiff:
+    with (_remove_on_cancel(output_path),
+          tifffile.TiffWriter(output_path, bigtiff=True) as tiff):
         for piece, M in zip(pieces, affines):
             tiff.write(
-                _layer_tiles(piece, M, origin_x, origin_y, canvas_w, canvas_h),
+                _checked(_layer_tiles(piece, M, origin_x, origin_y,
+                                      canvas_w, canvas_h), cancel),
                 shape=(canvas_h, canvas_w, 4),
                 dtype=np.uint8,
                 photometric="rgb",
@@ -520,7 +553,7 @@ def _geotiff_tags(scale: float, origin_x: float, origin_y: float):
 
 
 def export_geotiff(pieces: list, output_path: str, gcps: list,
-                   method: str = georef.DEFAULT_METHOD) -> bool:
+                   method: str = georef.DEFAULT_METHOD, cancel=None) -> bool:
     """Composite the pieces straight into a georeferenced TIFF. False if unfitted.
 
     There is no separate warping step and no intermediate raster. The
@@ -547,11 +580,13 @@ def export_geotiff(pieces: list, output_path: str, gcps: list,
     origin_x, origin_y, canvas_w, canvas_h = export_canvas(pieces, affines)
     _check_memory(canvas_w, _band_height(canvas_w))
 
-    with tifffile.TiffWriter(output_path, bigtiff=True) as tiff:
+    with (_remove_on_cancel(output_path),
+          tifffile.TiffWriter(output_path, bigtiff=True) as tiff):
         tiff.write(
-            _flattened_tiles(pieces, affines, origin_x, origin_y,
-                             canvas_w, canvas_h,
-                             interpolation=cv2.INTER_LANCZOS4),
+            _checked(_flattened_tiles(pieces, affines, origin_x, origin_y,
+                                      canvas_w, canvas_h,
+                                      interpolation=cv2.INTER_LANCZOS4),
+                     cancel),
             shape=(canvas_h, canvas_w, 4),
             dtype=np.uint8,
             photometric="rgb",
@@ -682,7 +717,8 @@ def write_qgis_project(project_path: str, raster_path: str,
     return project.write(project_path)
 
 
-def export_flattened_tiff(pieces: list, output_path: str, uncropped: bool = False):
+def export_flattened_tiff(pieces: list, output_path: str, uncropped: bool = False,
+                          cancel=None):
     """Composite every piece onto one canvas and write it as a tiled BigTIFF.
 
     With `uncropped`, a lassoed piece keeps the pixels outside its polygon: the
@@ -699,12 +735,13 @@ def export_flattened_tiff(pieces: list, output_path: str, uncropped: bool = Fals
     _check_memory(canvas_w, _band_height(canvas_w))
 
     with contextlib.ExitStack() as stack:
+        stack.enter_context(_remove_on_cancel(output_path))
         if uncropped:
             stack.enter_context(_lassos_lifted(pieces))
         tiff = stack.enter_context(tifffile.TiffWriter(output_path, bigtiff=True))
         tiff.write(
-            _flattened_tiles(pieces, affines, origin_x, origin_y,
-                             canvas_w, canvas_h, uncropped),
+            _checked(_flattened_tiles(pieces, affines, origin_x, origin_y,
+                                      canvas_w, canvas_h, uncropped), cancel),
             shape=(canvas_h, canvas_w, 4),
             dtype=np.uint8,
             photometric="rgb",

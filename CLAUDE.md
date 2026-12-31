@@ -30,7 +30,7 @@ puzzle_joiner/
   veloroute.py             # runs veloroute's `mix velo.map.image.from_qgis` on an export
   export.py                # Layered + flattened TIFF export
   undo.py                  # QUndoCommand subclasses (TransformCommand, SnapCommand, CropCommand, LockCommand, GeorefCommand, LegendGroupCommand)
-  worker.py                # WorkerSignals, Worker (QRunnable pattern)
+  worker.py                # WorkerSignals, Worker (QRunnable pattern), hold_until_done
   widgets.py               # All Qt widgets (handles, piece items, scene, view, thumbnails, dialogs)
   main_window.py           # MainWindow (toolbar, import flow, action handlers)
 tests/
@@ -45,6 +45,7 @@ tests/
   test_export.py           # export: rotation, band streaming, lasso + uncropped canvas
   test_georef.py           # georeferencing: canvas GCP mapping, fit, persistence, dialog
   test_veloroute.py        # veloroute import: arguments, overwrite answer, failure reporting
+  test_worker.py           # unreferenced workers deliver their signals without crashing
   test_boot.py             # smoke test: MainWindow constructs, legend add/undo/restore, groups
 ```
 
@@ -123,6 +124,8 @@ Runs veloroute's `mix velo.map.image.from_qgis <project> <article>` on the files
 
 The task also prints its own failures and still exits 0, so the exit status alone would call a failed conversion a success; the output is checked as well.
 
+**Cancelling.** A set `cancel` event sends SIGTERM, not SIGKILL. `mise exec` and the Elixir launcher both `exec`, so the signal reaches the BEAM, and the task traps it and stops its erlexec children — for docker that is `docker kill` on the container. SIGKILL would leave the container running, so it is only the fallback after `CANCEL_GRACE` seconds.
+
 ### `export.py`
 - **Layered TIFF**: each piece as a separate BigTIFF layer (deflate, 1024x1024 tiles).
 - **Flattened TIFF**: alpha-composite all pieces onto single canvas.
@@ -134,8 +137,12 @@ The task also prints its own failures and still exits 0, so the exit status alon
 - `canvas_gcps` pools every page's points in canvas coordinates, with no origin subtracted: the export derives its own origin after transforming. The coordinates are absolute, so adding or removing a legend cannot shift them.
 - `georef_transform` turns the fit into a grid whose pixel **is the fit's own scale**. At that pixel size the map's transform is a pure rotation, which is the whole trick: no rescaling of anything, and `_export_affines(pieces, global_transform=G)` then handles legends with the machinery that already existed. A legend rides the georeferencing as far as its anchor and is re-emitted upright there, so it **follows the map round without being turned with it** — see `legend.py`. `export_order` still composites legends last, so they sit on top. Verified on a plan whose pages sit at 16.6°: the legends come out axis-aligned and crisp.
 - **Map footprint** (`{name}_warped.geojson`): `map_footprint` traces the ground the map covers from the map pieces alone, so a legend — which sits beside the map, over ground it has nothing to do with — is never part of it. It cannot be read back off the finished raster: nothing in those pixels says which blob is a legend, and on a real plan `gdal_footprint` returned seven parts, six of them legends, with the map **fourth** in the list. Sorting by size works until a small map meets a large legend, so the export states the answer instead of leaving it to be inferred. `write_qgis_project` carries it as a vector layer, where the task's `.tif` filter passes over it.
+- **Cancelling.** Every TIFF writer takes a `cancel` event, checked once per tile by `_checked`, which raises `ExportCancelled` through `TiffWriter.write`. `_remove_on_cancel` deletes the partial file after the writer has closed it.
 - `_geotiff_tags` writes the pixel scale, tie point and CRS straight into the TIFF. Bolting them on afterwards with `gdal_translate` would re-encode every tile to record six numbers.
 - `_compute_optimal_rotation` sees map pieces only: a legend is not part of the shape being minimised, and it does not keep the angle it is measured at. `_export_affines` then rides each legend along the global rotation as far as its anchor, re-emits it upright, and runs `separate_legends` to nudge any overlaps apart (all three in `legend.py`); everything downstream is affine-generic and needs no legend case. `export_order` puts legends last so they composite on top.
+
+### `worker.py`
+`Worker` runs a function on `QThreadPool`. **A runnable must outlive the signals it emits.** The pool deletes a runnable once `run` returns, and with it the signals object it owns, while those signals are still queued for the GUI thread; delivering one then segfaults in shiboken, with no Python traceback. `hold_until_done` keeps the runnable in a module-level set until its `done` signal, emitted last, reaches the GUI thread. `Worker` and `ThumbnailWorker` both do this, so a caller may drop its reference right after `start()`, as `OsmView` does on every pan and zoom.
 
 ### `widgets.py`
 - `HandleItem`, `TransformHandles`: GIMP-style resize/rotate handles. `_snapped_rotation_delta` makes a legend magnetic about 0/90/180/270 within 8 degrees, shared by the rotate handle and the canvas-drag rotate since both compute the same delta. Legends only: the export squares one up regardless, so its canvas angle exists to line it up against a map that sits askew, and a page keeps the fine control matching needs.
@@ -155,6 +162,8 @@ The task also prints its own failures and still exits 0, so the exit status alon
 Toolbar workflow: Open PDF/Images → Auto-Detect → Snap → Cut → Add Legend → Georeference → Lock → Export. Add Legend and Georeference grey out while a legend is selected. Manages piece list, threading, progress dialogs.
 
 **Export.** `on_export` opens `ExportOptionsDialog` first and asks for a path second, so backing out of the choice costs nothing. The selected files are written one after another, never concurrently: each sizes its band to the free memory, and two in flight would each believe they had the RAM the other was using. A veloroute import runs last, on the same worker, once the project file is on disk; its outcome rides back beside the written paths, and a failure opens the task's own output rather than reducing it to a status line. When the georeferenced file was not asked for, the import's copy of it goes to a scratch directory removed in a `finally`, and only the files that were asked for are reported as written. An export that keeps nothing asks for no path at all, since there would be nothing to put there.
+
+The Cancel button beside the progress bar (`_run_with_progress(..., cancel=event)`) sets an event that the writers and the import both watch. The file in progress is removed; files already finished are kept and listed after "Export cancelled.".
 
 **Selection after an import.** `_select_first_page` picks the first page once pages are loaded, skipping legends. An import that lands on nothing selected opens with every page-only action reporting "select a page first".
 

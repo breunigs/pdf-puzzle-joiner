@@ -34,6 +34,9 @@ TIMEOUT = 60 * 60
 # launched it, and the shims directory on that PATH is not the binary.
 MISE = "/usr/local/bin/mise"
 
+# How long a cancelled task gets to stop its container before it is killed.
+CANCEL_GRACE = 30
+
 
 def available(repo_dir: str = REPO_DIR) -> bool:
     """Whether the veloroute checkout is where it is expected to be."""
@@ -86,7 +89,7 @@ def dev_server_running(repo_dir: str = REPO_DIR) -> bool:
 
 def run_import(project_path: str, article: str, repo_dir: str = REPO_DIR,
                timeout: int = TIMEOUT, overwrite: bool = False,
-               on_line=None) -> tuple:
+               on_line=None, cancel=None) -> tuple:
     """Run the import task on `project_path`. Returns (ok, output).
 
     `article` is whatever the task accepts to name an article — its name, or
@@ -103,6 +106,11 @@ def run_import(project_path: str, article: str, repo_dir: str = REPO_DIR,
 
     Answering no makes it stop with "not overwriting existing files", which
     comes back as a failure with that text, which is the truth of it.
+
+    Setting the `cancel` event stops the task with SIGTERM. The task traps it
+    and runs `docker kill` on its container. A SIGKILL would leave the
+    container running. If the task has not stopped after `CANCEL_GRACE`
+    seconds, it gets SIGKILL. A cancelled run comes back as a failure.
     """
     if not available(repo_dir):
         return False, f"no veloroute checkout at {repo_dir}"
@@ -129,6 +137,23 @@ def run_import(project_path: str, article: str, repo_dir: str = REPO_DIR,
 
     timer = threading.Timer(timeout, give_up)
     timer.start()
+
+    finished = threading.Event()
+    cancelled = threading.Event()
+
+    def watch_cancel():
+        while not finished.is_set():
+            if cancel.wait(0.2):
+                cancelled.set()
+                proc.terminate()
+                try:
+                    proc.wait(CANCEL_GRACE)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return
+
+    if cancel is not None:
+        threading.Thread(target=watch_cancel, daemon=True).start()
     lines = []
     try:
         proc.stdin.write("y\n" if overwrite else "n\n")
@@ -141,10 +166,13 @@ def run_import(project_path: str, article: str, repo_dir: str = REPO_DIR,
                 on_line(line)
         proc.wait()
     finally:
+        finished.set()
         timer.cancel()
         proc.stdout.close()
 
     output = "\n".join(lines).strip()
+    if cancelled.is_set():
+        return False, f"{TASK} was cancelled"
     if expired.is_set():
         return False, f"{TASK} did not finish within {timeout // 60} minutes"
     # The task reports its own failures on stdout and still exits 0, so the
