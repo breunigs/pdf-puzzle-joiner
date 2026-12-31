@@ -707,6 +707,46 @@ class TestSeparation:
                 assert M[1, 0] == pytest.approx(0.0, abs=1e-9)
 
 
+class TestLegendGroups:
+    """A group turns and moves as one body, so its members keep their layout."""
+
+    def _group(self, rot, group=1):
+        # A box with a strip stacked directly above it, as laid out on the canvas.
+        box = make_legend_piece(_page(), (300, 20, 80, 60), instance=1)
+        strip = make_legend_piece(_page(), (300, 100, 80, 20), instance=2)
+        box.rotation_deg = strip.rotation_deg = rot
+        t = math.radians(rot)
+        box.x, box.y = 200.0, 300.0
+        # strip centre is 40 px "up" from the box centre in their shared frame
+        strip.x = box.x + 40 * math.sin(t)
+        strip.y = box.y - 40 * math.cos(t)
+        box.legend_group = strip.legend_group = group
+        return box, strip
+
+    def _offset(self, rot, group=1):
+        box, strip = self._group(rot, group)
+        pieces = [_map_piece(400, 100, 200, 50), box, strip]
+        affines = _export_affines(pieces, global_transform=np.eye(3))
+        centre = lambda p, M: M @ np.array([p.image.shape[1] / 2, p.image.shape[0] / 2, 1.0])
+        return centre(strip, affines[2]) - centre(box, affines[1])
+
+    @pytest.mark.parametrize("rot", [0.0, 10.0, -25.0])
+    def test_members_keep_their_arrangement(self, rot):
+        np.testing.assert_allclose(self._offset(rot), [0.0, -40.0], atol=1e-6)
+
+    def test_ungrouped_members_drift_apart(self):
+        """The staircase a group exists to prevent."""
+        dx, _ = self._offset(25.0, group=0)
+        assert abs(dx) > 5
+
+    def test_anchor_pair_shows_the_shared_pivot(self):
+        box, strip = self._group(10.0)
+        pieces = [_map_piece(400, 100, 200, 50), box, strip]
+        a, _ = anchor_pair(box, pieces)
+        b, _ = anchor_pair(strip, pieces)
+        np.testing.assert_allclose(a, b, atol=1e-3)
+
+
 class TestLegendInAHole:
     """A hole is ground the map does not cover, so a legend may stand in it."""
 

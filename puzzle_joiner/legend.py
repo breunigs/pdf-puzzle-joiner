@@ -351,6 +351,22 @@ def _densify(pts: np.ndarray, per_edge: int = _ANCHOR_SAMPLES) -> np.ndarray:
     return np.vstack(edges).astype(np.float32)
 
 
+def _anchor_and_score(legend: PuzzlePiece, regions):
+    """(local anchor, score) for one legend; lower scores are nearer the map."""
+    local = legend.get_outline_points()
+    if not regions:
+        return local.mean(axis=0), 0.0
+    dense = _densify(local)
+    M = legend.get_affine_matrix().astype(np.float32)
+    world = cv2.transform(dense.reshape(-1, 1, 2), M).reshape(-1, 2)
+    # Depth is positive inside the map, so negating orders the candidates as:
+    # deepest inside, then nearest outside.
+    dists = [-_depth_in_map((float(px), float(py)), regions)
+             for px, py in world]
+    best = int(np.argmin(dists))
+    return dense[best], dists[best]
+
+
 def anchor_local(legend: PuzzlePiece, hulls, holes=None) -> np.ndarray:
     """The legend-local point to pivot on: the one nearest the assembled map.
 
@@ -362,18 +378,44 @@ def anchor_local(legend: PuzzlePiece, hulls, holes=None) -> np.ndarray:
     the pivot lands against the rim and the uprighting swings the legend about
     a point inside the hole.
     """
-    local = legend.get_outline_points()
+    return _anchor_and_score(legend, _regions(hulls, holes))[0]
+
+
+def legend_units(pieces) -> list:
+    """Indices of the legends that move as one: each group, and every ungrouped legend alone."""
+    units = []
+    groups = {}
+    for i, piece in enumerate(pieces):
+        if not piece.is_legend:
+            continue
+        if not piece.legend_group:
+            units.append([i])
+        elif piece.legend_group in groups:
+            groups[piece.legend_group].append(i)
+        else:
+            groups[piece.legend_group] = [i]
+            units.append(groups[piece.legend_group])
+    return units
+
+
+def unit_anchors(pieces, members, hulls, holes=None) -> dict:
+    """Each member's local coordinates of the unit's shared pivot.
+
+    The pivot is the member point nearest the map. Uprighting every member
+    about the same point turns the unit as one rigid body, so a group keeps
+    its arrangement.
+    """
     regions = _regions(hulls, holes)
-    if not regions:
-        return local.mean(axis=0)
-    dense = _densify(local)
-    M = legend.get_affine_matrix().astype(np.float32)
-    world = cv2.transform(dense.reshape(-1, 1, 2), M).reshape(-1, 2)
-    # Depth is positive inside the map, so negating orders the candidates as:
-    # deepest inside, then nearest outside.
-    dists = [-_depth_in_map((float(px), float(py)), regions)
-             for px, py in world]
-    return dense[int(np.argmin(dists))]
+    scored = [(_anchor_and_score(pieces[i], regions), i) for i in members]
+    (local, _), owner = min(scored, key=lambda item: (item[0][1], item[1]))
+    M = pieces[owner].get_affine_matrix()
+    pivot = M @ np.array([local[0], local[1], 1.0])
+    anchors = {owner: local}
+    for i in members:
+        if i != owner:
+            inv = cv2.invertAffineTransform(pieces[i].get_affine_matrix())
+            anchors[i] = inv @ np.array([pivot[0], pivot[1], 1.0])
+    return anchors
 
 
 def _nearest_on_segment(p, a, b):
@@ -416,16 +458,21 @@ def nearest_map_point(point: np.ndarray, hulls) -> np.ndarray:
 def anchor_pair(legend: PuzzlePiece, pieces) -> tuple:
     """World-space (legend anchor, nearest map point) for a legend, or None.
 
-    Used by the canvas to show which point the export will pivot on.
+    Used by the canvas to show which point the export will pivot on. For a
+    grouped legend that is the group's shared pivot.
     """
     regions = map_regions(pieces)
     if not regions:
         return None
     hulls = [outline for outline, _ in regions]
     holes = [rings for _, rings in regions]
-    local = anchor_local(legend, hulls, holes)
+    pieces = list(pieces)
+    if legend not in pieces:
+        pieces.append(legend)
+    unit = next(u for u in legend_units(pieces) if pieces.index(legend) in u)
+    local = unit_anchors(pieces, unit, hulls, holes)[pieces.index(legend)]
     M = legend.get_affine_matrix().astype(np.float32)
-    world = cv2.transform(local.reshape(1, 1, 2).astype(np.float32), M).reshape(2)
+    world = cv2.transform(np.asarray(local, np.float32).reshape(1, 1, 2), M).reshape(2)
     return world, nearest_map_point(world, _boundaries(hulls, holes))
 
 
@@ -560,16 +607,18 @@ def _separation_shift(moving, obstacles, outward, allow_reverse=False) -> np.nda
 def separate_legends(pieces, affines, anchors) -> list:
     """Nudge uprighted legends until none overlaps the map or another legend.
 
-    Uprighting pivots each legend on its own anchor, which changes its footprint
+    Uprighting pivots each unit on its own anchor, which changes its footprint
     and can drive it into a neighbour that was clear on the canvas — the pivots
-    are per legend, so nothing about the rotation keeps two of them apart.
+    are per unit, so nothing about the rotation keeps two of them apart.
 
-    Legends are resolved nearest-the-map first, so the closest one keeps its
-    place and the farther one yields; ties go to the lower instance number,
-    which makes the result independent of the order pieces arrive in.
+    A group is one unit (see `legend_units`): it is measured and moved as a
+    whole, so its members keep their arrangement. Units are resolved
+    nearest-the-map first, so the closest one keeps its place and the farther
+    one yields; ties go to the lower instance number, which makes the result
+    independent of the order pieces arrive in.
     """
-    indices = [i for i, p in enumerate(pieces) if p.is_legend]
-    if not indices:
+    units = legend_units(pieces)
+    if not units:
         return affines
     result = list(affines)
     regions = [(transformed_outline(p, M), transformed_holes(p, M))
@@ -582,29 +631,32 @@ def separate_legends(pieces, affines, anchors) -> list:
     # they leave a hole open for a legend to stand in.
     bounds = _boundaries(hulls, holes)
     points = {i: transformed_outline(pieces[i], affines[i]).astype(np.float64)
-              for i in indices}
-    parts = {i: _convex_cover(points[i]) for i in indices}
+              for unit in units for i in unit}
+    parts = {i: _convex_cover(points[i]) for unit in units for i in unit}
 
-    def rank(i):
+    def rank(unit):
+        instance = min(pieces[i].legend_instance for i in unit)
         if not bounds:
-            return (0.0, pieces[i].legend_instance)
+            return (0.0, instance)
         gap = min(float(np.linalg.norm(p - nearest_map_point(p, bounds)))
-                  for p in points[i].astype(np.float32))
-        return (gap, pieces[i].legend_instance)
+                  for i in unit for p in points[i].astype(np.float32))
+        return (gap, instance)
 
     obstacles = [t.astype(np.float64)
                  for o, hs in regions for t in convex_parts(o, hs)]
-    for i in sorted(indices, key=rank):
-        moving = parts[i]
-        anchor_world = result[i] @ np.array([anchors[i][0], anchors[i][1], 1.0])
+    for unit in sorted(units, key=rank):
+        moving = [part for i in unit for part in parts[i]]
+        first = unit[0]
+        anchor_world = result[first] @ np.array([anchors[first][0], anchors[first][1], 1.0])
         outward, on_the_map = _outward_direction(
-            anchor_world, hulls, points[i], holes)
+            anchor_world, hulls, np.vstack([points[i] for i in unit]), holes)
         shift = _separation_shift(moving, obstacles, outward,
                                   allow_reverse=on_the_map)
         if np.any(shift):
-            M = result[i].copy()
-            M[:, 2] += shift
-            result[i] = M
+            for i in unit:
+                M = result[i].copy()
+                M[:, 2] += shift
+                result[i] = M
             moving = [part + shift for part in moving]
         obstacles.extend(moving)
     return result

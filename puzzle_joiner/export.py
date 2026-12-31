@@ -10,7 +10,7 @@ import tifffile
 from . import georef
 from .memory import available_memory as _available_memory
 from .model import PuzzlePiece
-from .legend import anchor_local, map_regions, separate_legends, upright_affine
+from .legend import legend_units, map_regions, separate_legends, unit_anchors, upright_affine
 
 TILE = 1024
 # Byte budget for one horizontal band of the canvas. Bands are rendered and
@@ -82,7 +82,7 @@ def _export_affines(pieces, global_transform=None):
     The map is rotated to the angle that minimises the canvas. Legends ride along
     with that rotation only as far as their anchor point: each is then re-emitted
     axis-aligned about that point, so it comes out upright without drifting away
-    from the map. Legends are left out of the angle search — they are not part of
+    from the map. A legend group shares one anchor, so it turns as one body. Legends are left out of the angle search — they are not part of
     the shape being minimised, and they do not keep the angle they are measured at.
 
     Squaring a legend up changes its footprint, so a last pass nudges legends off
@@ -110,13 +110,14 @@ def _export_affines(pieces, global_transform=None):
     regions = map_regions(map_pieces) if legends else []
     hulls = [outline for outline, _ in regions]
     holes = [rings for _, rings in regions]
-    result = []
     anchors = {}
+    for unit in legend_units(pieces):
+        anchors.update(unit_anchors(pieces, unit, hulls, holes))
+    result = []
     for idx, (piece, M) in enumerate(zip(pieces, base)):
         if R3 is not None:
             M = (R3 @ np.vstack([M, [0, 0, 1]]))[:2]
         if piece.is_legend:
-            anchors[idx] = anchor_local(piece, hulls, holes)
             M = upright_affine(M, anchors[idx])
         result.append(M)
     if legends:
