@@ -25,6 +25,15 @@ def _set_low_priority():
         pass
 
 
+def _prefer_oom_kill():
+    """Make this process, and every process it starts, the OOM killer's first pick."""
+    try:
+        with open("/proc/self/oom_score_adj", "w") as f:
+            f.write("1000")
+    except OSError:
+        pass
+
+
 def _for_all_threads(fn):
     """Call fn(tid) for every thread in the current process bar the main one.
 

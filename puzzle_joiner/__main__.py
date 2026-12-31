@@ -8,6 +8,7 @@ from PySide6.QtCore import QTimer
 
 from .cache import cleanup_old_cache_entries
 from .main_window import MainWindow
+from .priority import _prefer_oom_kill
 
 # External binary -> apt package name
 _REQUIRED_EXTERNALS = {
@@ -39,6 +40,7 @@ def _check_external_dependencies():
 
 
 def main():
+    _prefer_oom_kill()
     logging.basicConfig(
         level=logging.DEBUG,
         format="%(asctime)s.%(msecs)03d %(name)s %(message)s",

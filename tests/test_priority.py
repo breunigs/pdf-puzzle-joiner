@@ -45,3 +45,13 @@ class TestMainThreadIsSpared:
         finally:
             release.set()
             helper.join(5)
+
+
+def test_prefer_oom_kill_is_inherited():
+    import subprocess
+    import sys
+    code = ("from puzzle_joiner.priority import _prefer_oom_kill; import subprocess; "
+            "_prefer_oom_kill(); "
+            "print(subprocess.run(['cat', '/proc/self/oom_score_adj'], capture_output=True, text=True).stdout)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True).stdout
+    assert out.strip() == "1000"

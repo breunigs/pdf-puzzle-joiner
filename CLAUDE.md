@@ -19,7 +19,7 @@ Makefile                   # make check: syntax, unit tests, boot test
 puzzle_joiner/
   __init__.py              # Empty
   __main__.py              # main() entry point (also supports python -m puzzle_joiner)
-  priority.py              # LOW_PRIO prefix, _set_low_priority() for nice/ionice/chrt
+  priority.py              # LOW_PRIO prefix, _set_low_priority() for nice/ionice/chrt, OOM preference
   model.py                 # PuzzlePiece data model
   preprocessing.py         # PDF split, border crop, legend removal, auto-crop computation
   cache.py                 # Page cache (~/.cache/puzzle-joiner/{md5}/)
