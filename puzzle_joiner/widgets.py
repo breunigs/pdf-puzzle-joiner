@@ -32,7 +32,7 @@ from . import veloroute
 from .model import PuzzlePiece
 from .legend import anchor_pair
 from .priority import LOW_PRIO
-from .worker import Worker
+from .worker import Worker, hold_until_done
 from .preprocessing import parse_page_range
 
 
@@ -1151,6 +1151,7 @@ class ThumbnailPanel(QWidget):
 class ThumbnailWorkerSignals(QObject):
     """Signals for ThumbnailWorker: emits (page_num, QPixmap) when done."""
     ready = Signal(int, object)  # page_num (1-indexed), QPixmap
+    done = Signal()
 
 
 class ThumbnailWorker(QRunnable):
@@ -1161,6 +1162,7 @@ class ThumbnailWorker(QRunnable):
         self.pdf_path = pdf_path
         self.page_num = page_num
         self.signals = ThumbnailWorkerSignals()
+        hold_until_done(self, self.signals.done)
 
     def run(self):
         try:
@@ -1197,6 +1199,8 @@ class ThumbnailWorker(QRunnable):
                 self.signals.ready.emit(self.page_num, pixmap)
         except Exception:
             pass
+        finally:
+            self.signals.done.emit()
 
 
 class PdfImportDialog(QDialog):
