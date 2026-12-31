@@ -67,6 +67,8 @@ A hole only ever subtracts, so `get_outline_points()` keeps reporting the outer 
 ### `preprocessing.py`
 Pipeline: `pdfseparate` → ImageMagick convert at 300 DPI → border line detection via Hough transform (`autocrop_border_lines`) → legend/margin removal (`remove_legend`) → auto-crop computation (`compute_auto_crop_rect`). Also contains `_convert_and_process_page` worker for ProcessPoolExecutor. Imports `LOW_PRIO` from `priority`.
 
+**Image pages.** A page that is one image (`extract_page_image`) is taken at the image's native resolution with `pdfimages` instead of rendered at 300 DPI, which would only resample it. It qualifies with a single image covering half the page or more, and only if a low-resolution render matches the image — that check rejects vector overlays and also finds the image's rotation or mirroring, which `pdfimages` does not apply. Extraction is PPM, not PNG: a 35 Mpx page takes 2 s against 23 s.
+
 **Render scheduling.** `render_pages` starts uncached page renders one at a time, each once the previous one has finished or run for `RENDER_START_GAP` (5 s), and only while `MemAvailable` exceeds the largest per-page footprint seen so far. A footprint comes from the summed RSS of the running renders (divided by their count) and from the peak each finished page reports through `_render_page_measured`. With nothing running, the next page always starts.
 
 ### `cache.py`

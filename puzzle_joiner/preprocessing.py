@@ -43,6 +43,108 @@ def split_pdf_pages(pdf_path: str, work_dir: str, pages=None) -> list:
     return result
 
 
+MIN_IMAGE_COVERAGE = 0.5
+MAX_IMAGE_MISMATCH = 12.0
+_CHECK_SIZE = 512
+
+
+def _sole_page_image(pdf_page_path: str):
+    """(width_px, height_px, width_in, height_in) of the page's only image, or None."""
+    out = subprocess.run(
+        [*LOW_PRIO, "pdfimages", "-list", pdf_page_path],
+        capture_output=True, text=True,
+    ).stdout.splitlines()[2:]
+    if len(out) != 1:
+        return None
+    cols = out[0].split()
+    if cols[2] != "image":
+        return None
+    w, h = int(cols[3]), int(cols[4])
+    xppi, yppi = float(cols[12]), float(cols[13])
+    if xppi <= 0 or yppi <= 0:
+        return None
+    return w, h, w / xppi, h / yppi
+
+
+def _page_size_in(pdf_page_path: str):
+    out = subprocess.run(
+        [*LOW_PRIO, "pdfinfo", pdf_page_path], capture_output=True, text=True,
+    ).stdout
+    m = re.search(r"Page size:\s+([\d.]+)\s+x\s+([\d.]+)", out)
+    return (float(m.group(1)) / 72, float(m.group(2)) / 72) if m else None
+
+
+def _orientations(img: np.ndarray):
+    for flip in (False, True):
+        base = img[:, ::-1] if flip else img
+        for k in range(4):
+            yield (flip, k), np.rot90(base, k)
+
+
+def _orient(img: np.ndarray, flip: bool, k: int) -> np.ndarray:
+    return np.ascontiguousarray(np.rot90(img[:, ::-1] if flip else img, k))
+
+
+def extract_page_image(pdf_page_path: str):
+    """The page's image at its native resolution, when that image alone is
+    the page. Returns a trimmed BGR array, or None to render instead.
+
+    Only a page with a single image covering at least MIN_IMAGE_COVERAGE of
+    it qualifies. A low-resolution render of the page must then match the
+    image, which also finds how it is rotated or mirrored on the page.
+    """
+    info = _sole_page_image(pdf_page_path)
+    page = _page_size_in(pdf_page_path)
+    if info is None or page is None:
+        return None
+    _, _, img_w_in, img_h_in = info
+    if img_w_in * img_h_in < MIN_IMAGE_COVERAGE * page[0] * page[1]:
+        return None
+
+    stem = pdf_page_path[:-4] + "_img"
+    low_png = pdf_page_path[:-4] + "_check"
+    try:
+        subprocess.run(
+            [*LOW_PRIO, "pdfimages", "-f", "1", "-l", "1", pdf_page_path, stem],
+            check=True, capture_output=True,
+        )
+        files = glob.glob(glob.escape(stem) + "-*")
+        img = cv2.imread(files[0], cv2.IMREAD_COLOR) if len(files) == 1 else None
+        if img is None:
+            return None
+        dpi = _CHECK_SIZE / max(img_w_in, img_h_in)
+        subprocess.run(
+            [*LOW_PRIO, "pdftocairo", "-png", "-singlefile", "-r", f"{dpi:.3f}",
+             pdf_page_path, low_png],
+            check=True, capture_output=True,
+        )
+        low = cv2.imread(low_png + ".png", cv2.IMREAD_COLOR)
+    finally:
+        for f in glob.glob(glob.escape(stem) + "-*") + [low_png + ".png"]:
+            if os.path.exists(f):
+                os.remove(f)
+    if low is None:
+        return None
+
+    x, y, w, h = autocrop_image_rect(low)
+    low = low[y:y+h, x:x+w].astype(np.float32)
+    scale = _CHECK_SIZE / max(img.shape[:2])
+    small = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    best = None
+    for orientation, cand in _orientations(small):
+        cx, cy, cw, ch = autocrop_image_rect(np.ascontiguousarray(cand))
+        cand = cand[cy:cy+ch, cx:cx+cw]
+        if abs(cw / ch - w / h) > 0.05 * (w / h):
+            continue
+        cand = cv2.resize(np.ascontiguousarray(cand), (w, h), interpolation=cv2.INTER_AREA)
+        diff = float(np.mean(np.abs(cand.astype(np.float32) - low)))
+        if best is None or diff < best[0]:
+            best = (diff, orientation)
+    if best is None or best[0] > MAX_IMAGE_MISMATCH:
+        return None
+    return autocrop_image(_orient(img, *best[1]))
+
+
 def _convert_and_process_page(args):
     """Worker: convert single PDF page to PNG, compute crop rect, save uncropped to cache.
 
@@ -54,15 +156,17 @@ def _convert_and_process_page(args):
     """
     pdf_page_path, page_num, idx, cache_path, autocrop_path = args
     png_path = pdf_page_path.replace(".pdf", ".png")
-    subprocess.run(
-        [
-            *LOW_PRIO, "convert", "-density", "300", "-background", "white",
-            pdf_page_path, "-background", "white", "-alpha", "remove",
-            "-trim", "-depth", "8", "-quality", "00", png_path,
-        ],
-        check=True,
-    )
-    img = cv2.imread(png_path, cv2.IMREAD_COLOR)
+    img = extract_page_image(pdf_page_path)
+    if img is None:
+        subprocess.run(
+            [
+                *LOW_PRIO, "convert", "-density", "300", "-background", "white",
+                pdf_page_path, "-background", "white", "-alpha", "remove",
+                "-trim", "-depth", "8", "-quality", "00", png_path,
+            ],
+            check=True,
+        )
+        img = cv2.imread(png_path, cv2.IMREAD_COLOR)
     if img is None:
         return None
     crop_rect = compute_auto_crop_rect(img)

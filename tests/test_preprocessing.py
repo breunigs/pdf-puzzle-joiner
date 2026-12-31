@@ -123,3 +123,84 @@ def test_descendants_rss_counts_child():
     finally:
         p.kill()
         p.wait()
+
+
+def _write_pdf(path, page_w, page_h, image, content):
+    """A one-page PDF drawing `image` (RGB uint8) as /Im0 with `content`."""
+    import zlib
+    h, w = image.shape[:2]
+    data = zlib.compress(image.tobytes())
+    content = content.encode()
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w} {page_h}] "
+         f"/Resources << /XObject << /Im0 5 0 R >> >> /Contents 4 0 R >>").encode(),
+        b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream",
+        (f"<< /Type /XObject /Subtype /Image /Width {w} /Height {h} "
+         f"/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode "
+         f"/Length {len(data)} >>\nstream\n").encode() + data + b"\nendstream",
+    ]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    with open(path, "wb") as f:
+        f.write(out)
+
+
+def _test_image():
+    """300x200 RGB with no symmetry, so every orientation looks different."""
+    import numpy as np
+    y, x = np.mgrid[0:200, 0:300]
+    img = np.stack([x * 255 // 300, y * 255 // 200, np.full_like(x, 90)], -1).astype(np.uint8)
+    img[20:80, 30:120] = (200, 30, 30)
+    img[130:180, 220:280] = (20, 20, 160)
+    return img
+
+
+needs_poppler = pytest.mark.skipif(
+    __import__("shutil").which("pdftocairo") is None, reason="poppler not installed")
+
+
+@needs_poppler
+class TestExtractPageImage:
+    def test_full_page_image_comes_out_native(self, tmp_path):
+        import cv2
+        from puzzle_joiner.preprocessing import extract_page_image
+        img = _test_image()
+        pdf = str(tmp_path / "page.pdf")
+        _write_pdf(pdf, 216, 144, img, "q 216 0 0 144 0 0 cm /Im0 Do Q")
+        out = extract_page_image(pdf)
+        assert out is not None and out.shape == (200, 300, 3)
+        assert (abs(out.astype(int) - cv2.cvtColor(img, cv2.COLOR_RGB2BGR)) <= 1).all()
+
+    def test_rotated_placement_is_undone(self, tmp_path):
+        import cv2
+        import numpy as np
+        from puzzle_joiner.preprocessing import extract_page_image
+        img = _test_image()
+        pdf = str(tmp_path / "page.pdf")
+        _write_pdf(pdf, 144, 216, img, "q 0 216 -144 0 144 0 cm /Im0 Do Q")
+        out = extract_page_image(pdf)
+        assert out is not None and out.shape == (300, 200, 3)
+        expected = np.rot90(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), 1)
+        assert (abs(out.astype(int) - expected) <= 1).all()
+
+    def test_vector_overlay_renders_instead(self, tmp_path):
+        from puzzle_joiner.preprocessing import extract_page_image
+        pdf = str(tmp_path / "page.pdf")
+        _write_pdf(pdf, 216, 144, _test_image(),
+                   "q 216 0 0 144 0 0 cm /Im0 Do Q 0 g 20 20 80 60 re f")
+        assert extract_page_image(pdf) is None
+
+    def test_small_image_renders_instead(self, tmp_path):
+        from puzzle_joiner.preprocessing import extract_page_image
+        pdf = str(tmp_path / "page.pdf")
+        _write_pdf(pdf, 600, 400, _test_image(), "q 216 0 0 144 0 0 cm /Im0 Do Q")
+        assert extract_page_image(pdf) is None
